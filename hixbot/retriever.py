@@ -43,18 +43,40 @@ class QdrantRetriever:
     async def ensure_collection(self, guild_id: int, vector_size: int) -> None:
         if aiohttp is None:
             raise RuntimeError("aiohttp is not installed")
-        payload = {"vectors": {"size": vector_size, "distance": "Cosine"}}
+        collection = self.collection_name(guild_id)
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{self.base_url}/collections/{collection}") as response:
+                if response.status == 200:
+                    data = await response.json()
+                    existing_size = (
+                        (data.get("result") or {})
+                        .get("config", {})
+                        .get("params", {})
+                        .get("vectors", {})
+                        .get("size")
+                    )
+                    if existing_size is not None and existing_size != vector_size:
+                        raise RuntimeError(
+                            f"Qdrant collection {collection} already stores "
+                            f"{existing_size}-dim vectors, but the embedding "
+                            f"provider just returned {vector_size} dims "
+                            "(did OLLAMA_EMBED_MODEL change?). Refusing to "
+                            "index into a mismatched collection."
+                        )
+                    return
+                if response.status != 404:
+                    response.raise_for_status()
+
+            payload = {"vectors": {"size": vector_size, "distance": "Cosine"}}
             async with session.put(
-                f"{self.base_url}/collections/{self.collection_name(guild_id)}",
+                f"{self.base_url}/collections/{collection}",
                 json=payload,
             ) as response:
                 if response.status == 409:
-                    # Someone else (or an earlier call) already created
-                    # this collection with the same vector size; that's the
-                    # steady-state case once a guild has indexed anything,
-                    # not a real error.
+                    # Created concurrently between the GET above and this
+                    # PUT. The next call's GET will catch a genuine
+                    # dimension mismatch, so this race isn't a real error.
                     return
                 response.raise_for_status()
 

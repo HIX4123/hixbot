@@ -2,10 +2,16 @@ from __future__ import annotations
 
 import json
 import logging
+import logging.handlers
 from pathlib import Path
 from typing import Any
 
 DECISION_LOGGER_NAME = "hixbot.decisions"
+
+# Every gate-evaluated message writes at least one line here, so on an
+# active server this can grow quickly; rotate rather than growing forever.
+_MAX_BYTES = 10 * 1024 * 1024
+_BACKUP_COUNT = 5
 
 
 def configure_decision_logger(log_path: Path) -> logging.Logger:
@@ -19,7 +25,9 @@ def configure_decision_logger(log_path: Path) -> logging.Logger:
     logger.propagate = False
     if not logger.handlers:
         log_path.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(log_path, encoding="utf-8")
+        handler = logging.handlers.RotatingFileHandler(
+            log_path, maxBytes=_MAX_BYTES, backupCount=_BACKUP_COUNT, encoding="utf-8"
+        )
         handler.setFormatter(logging.Formatter("%(message)s"))
         logger.addHandler(handler)
     return logger

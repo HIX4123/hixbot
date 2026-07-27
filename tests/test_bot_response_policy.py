@@ -9,7 +9,7 @@ from unittest.mock import PropertyMock, patch
 
 import hixbot.bot as bot_module
 from hixbot.bot import HixbotClient
-from hixbot.models import ChatResult
+from hixbot.models import ChatResult, RetrievedChunk, WikiChunk
 from hixbot.policy import ResponsePolicyEngine
 from hixbot.storage import SQLiteStore, now_ts
 
@@ -31,6 +31,19 @@ class FakeEmbeddings:
 class FakeRetriever:
     async def search(self, guild_id, query_vector, limit=5):
         return []
+
+
+class FailingRetriever:
+    async def search(self, guild_id, query_vector, limit=5):
+        raise RuntimeError("qdrant unreachable")
+
+
+class ScoredRetriever:
+    def __init__(self, results: list) -> None:
+        self.results = results
+
+    async def search(self, guild_id, query_vector, limit=5):
+        return self.results
 
 
 class FakeResponseJudge:
@@ -182,6 +195,107 @@ class BotResponsePolicyTests(unittest.IsolatedAsyncioTestCase):
             retrieval_events = [e for e in events if e["event"] == "retrieval"]
             self.assertEqual(len(retrieval_events), 1)
             self.assertEqual(retrieval_events[0]["candidates"], [])
+            self.assertIsNone(retrieval_events[0]["error"])
+            client.store.close()
+
+    async def test_logged_injected_flag_matches_the_actual_filter_result(self) -> None:
+        # The "injected" flag in the retrieval log must come from the same
+        # filter that decides what actually goes into the prompt, not a
+        # second, independently reimplemented threshold check that could
+        # silently drift out of sync with it.
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self.make_client(tmp, judge_result=True)
+            above = RetrievedChunk(
+                chunk=WikiChunk(id="a", guild_id=1, heading="발로란트 파티", text="t", path="p"),
+                score=0.9,
+            )
+            below = RetrievedChunk(
+                chunk=WikiChunk(id="b", guild_id=1, heading="무관한 내용", text="t", path="p"),
+                score=0.2,
+            )
+            client.retriever = ScoredRetriever([above, below])
+            channel = FakeChannel(2)
+            timestamp = now_ts()
+            client.store.append_buffer_message(
+                guild_id=1,
+                channel_id=2,
+                author_id=20,
+                author_name="user-20",
+                content="오늘 뭐 하지?",
+                created_at=timestamp,
+            )
+            client.store.append_buffer_message(
+                guild_id=1,
+                channel_id=2,
+                author_id=21,
+                author_name="user-21",
+                content="가볍게 한 판?",
+                created_at=timestamp,
+            )
+            message = make_message(content="그럼 뭐 할까", channel=channel, author_id=22)
+
+            with patch.object(
+                bot_module,
+                "discord",
+                SimpleNamespace(AllowedMentions=SimpleNamespace(none=lambda: None)),
+            ):
+                await HixbotClient.on_message(client, message)
+
+            retrieval_events = [
+                e for e in client.decision_logger.events() if e["event"] == "retrieval"
+            ]
+            candidates = retrieval_events[0]["candidates"]
+            self.assertEqual(
+                candidates,
+                [
+                    {"heading": "발로란트 파티", "score": 0.9, "injected": True},
+                    {"heading": "무관한 내용", "score": 0.2, "injected": False},
+                ],
+            )
+            client.store.close()
+
+    async def test_retrieval_failure_is_logged_distinctly_from_no_results(self) -> None:
+        # An empty Wiki and a downed Qdrant should not look identical in
+        # the decision log — otherwise Phase 2 tuning can't tell "nothing
+        # relevant" apart from "retrieval was broken during this message."
+        with tempfile.TemporaryDirectory() as tmp:
+            client = self.make_client(tmp, judge_result=True)
+            client.retriever = FailingRetriever()
+            channel = FakeChannel(2)
+            timestamp = now_ts()
+            client.store.append_buffer_message(
+                guild_id=1,
+                channel_id=2,
+                author_id=20,
+                author_name="user-20",
+                content="오늘 뭐 하지?",
+                created_at=timestamp,
+            )
+            client.store.append_buffer_message(
+                guild_id=1,
+                channel_id=2,
+                author_id=21,
+                author_name="user-21",
+                content="가볍게 한 판?",
+                created_at=timestamp,
+            )
+            message = make_message(content="그럼 뭐 할까", channel=channel, author_id=22)
+
+            with patch.object(
+                bot_module,
+                "discord",
+                SimpleNamespace(AllowedMentions=SimpleNamespace(none=lambda: None)),
+            ):
+                await HixbotClient.on_message(client, message)
+
+            retrieval_events = [
+                e for e in client.decision_logger.events() if e["event"] == "retrieval"
+            ]
+            self.assertEqual(len(retrieval_events), 1)
+            self.assertEqual(retrieval_events[0]["candidates"], [])
+            self.assertIn("qdrant unreachable", retrieval_events[0]["error"])
+            # The bot should still reply even though Wiki retrieval failed.
+            self.assertEqual(channel.sent, ["짧게 끼어들기"])
             client.store.close()
 
     async def test_semantic_candidate_stays_quiet_when_judge_rejects(self) -> None:

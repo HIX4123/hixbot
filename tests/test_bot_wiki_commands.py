@@ -45,33 +45,36 @@ class WikiDeleteWiringTests(unittest.IsolatedAsyncioTestCase):
         indexer = FakeIndexer()
         client = self.make_client(wiki=wiki, indexer=indexer)
 
-        deleted = await HixbotClient._wiki_delete(client, 123, "발로란트")
+        deleted, vector_delete_ok = await HixbotClient._wiki_delete(client, 123, "발로란트")
 
         self.assertEqual(deleted, ["chunk-a", "chunk-b"])
+        self.assertTrue(vector_delete_ok)
         self.assertEqual(wiki.delete_calls, [(123, "발로란트")])
         self.assertEqual(indexer.delete_chunks_calls, [(123, ["chunk-a", "chunk-b"])])
 
-    async def test_qdrant_delete_failure_does_not_raise(self) -> None:
+    async def test_qdrant_delete_failure_does_not_raise_but_is_reported(self) -> None:
         # The Markdown deletion already happened; a Qdrant hiccup shouldn't
-        # crash the command, but the caller still needs the deleted ids to
-        # report an accurate count to the user.
+        # crash the command, but the caller needs to know it happened so it
+        # doesn't tell the user the vectors are gone when they aren't.
         wiki = FakeWiki(deleted_ids=["chunk-a"])
         indexer = FakeIndexer()
         indexer.delete_chunks_should_fail = True
         client = self.make_client(wiki=wiki, indexer=indexer)
 
-        deleted = await HixbotClient._wiki_delete(client, 123, "발로란트")
+        deleted, vector_delete_ok = await HixbotClient._wiki_delete(client, 123, "발로란트")
 
         self.assertEqual(deleted, ["chunk-a"])
+        self.assertFalse(vector_delete_ok)
 
     async def test_delete_with_no_matches_does_not_call_qdrant(self) -> None:
         wiki = FakeWiki(deleted_ids=[])
         indexer = FakeIndexer()
         client = self.make_client(wiki=wiki, indexer=indexer)
 
-        deleted = await HixbotClient._wiki_delete(client, 123, "없는항목")
+        deleted, vector_delete_ok = await HixbotClient._wiki_delete(client, 123, "없는항목")
 
         self.assertEqual(deleted, [])
+        self.assertTrue(vector_delete_ok)
         self.assertEqual(indexer.delete_chunks_calls, [(123, [])])
 
 

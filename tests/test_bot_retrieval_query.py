@@ -7,9 +7,9 @@ from hixbot.bot import HixbotClient
 from hixbot.models import BufferedMessage
 
 
-def _message(content: str) -> BufferedMessage:
+def _message(content: str, *, id: int = 1) -> BufferedMessage:
     return BufferedMessage(
-        id=1,
+        id=id,
         guild_id=1,
         channel_id=2,
         author_id=3,
@@ -27,25 +27,25 @@ class RetrievalQueryTextTests(unittest.TestCase):
 
     def test_folds_in_recent_context_for_a_short_reactive_message(self) -> None:
         client = self.make_client(context_messages=3)
-        recent = [_message("발로란트 한 판 하실 분"), _message("ㄱㄱ 콜")]
+        recent = [_message("발로란트 한 판 하실 분", id=10), _message("ㄱㄱ 콜", id=11)]
         text = client._retrieval_query_text(recent, "ㅋㅋ")
         self.assertEqual(text, "발로란트 한 판 하실 분\nㄱㄱ 콜\nㅋㅋ")
 
     def test_only_uses_the_configured_window_size(self) -> None:
         client = self.make_client(context_messages=1)
-        recent = [_message("첫 메시지"), _message("두번째 메시지")]
+        recent = [_message("첫 메시지", id=10), _message("두번째 메시지", id=11)]
         text = client._retrieval_query_text(recent, "지금 메시지")
         self.assertEqual(text, "두번째 메시지\n지금 메시지")
 
     def test_skips_context_entirely_when_window_is_zero(self) -> None:
         client = self.make_client(context_messages=0)
-        recent = [_message("무시될 맥락")]
+        recent = [_message("무시될 맥락", id=10)]
         text = client._retrieval_query_text(recent, "지금 메시지")
         self.assertEqual(text, "지금 메시지")
 
     def test_ignores_blank_context_messages(self) -> None:
         client = self.make_client(context_messages=3)
-        recent = [_message("   "), _message("실제 내용")]
+        recent = [_message("   ", id=10), _message("실제 내용", id=11)]
         text = client._retrieval_query_text(recent, "현재")
         self.assertEqual(text, "실제 내용\n현재")
 
@@ -55,16 +55,44 @@ class RetrievalQueryTextTests(unittest.TestCase):
         # already ends with the current message. Without deduping, it would
         # show up twice in the embedded query text.
         client = self.make_client(context_messages=3)
-        recent = [_message("발로란트 한 판 하실 분"), _message("ㅋㅋ")]
-        text = client._retrieval_query_text(recent, "ㅋㅋ")
-        self.assertEqual(text, "발로란트 한 판 하실 분\nㅋㅋ")
+        recent = [
+            _message("발로란트 한 판 하실 분", id=10),
+            _message("아무말", id=11),
+            _message("ㅋㅋ", id=12),
+        ]
+        text = client._retrieval_query_text(recent, "ㅋㅋ", current_buffer_id=12)
+        self.assertEqual(text, "발로란트 한 판 하실 분\n아무말\nㅋㅋ")
+
+    def test_keeps_a_full_window_of_context_even_after_dropping_the_duplicate(self) -> None:
+        # Regression test: recent[-window:] alone would include the (soon
+        # to be dropped) duplicate current-message entry, leaving only
+        # window-1 real context messages after the drop. Fetching one extra
+        # candidate up front keeps the window full.
+        client = self.make_client(context_messages=2)
+        recent = [
+            _message("첫번째", id=10),
+            _message("두번째", id=11),
+            _message("세번째", id=12),
+            _message("ㅋㅋ", id=13),
+        ]
+        text = client._retrieval_query_text(recent, "ㅋㅋ", current_buffer_id=13)
+        self.assertEqual(text, "두번째\n세번째\nㅋㅋ")
+
+    def test_does_not_drop_a_genuine_earlier_message_with_the_same_text(self) -> None:
+        # Dedup is id-based, not content-based: an earlier message that
+        # merely has the same text as the current one is real context and
+        # must survive.
+        client = self.make_client(context_messages=3)
+        recent = [_message("ㅋㅋ", id=10), _message("ㅋㅋ", id=11)]
+        text = client._retrieval_query_text(recent, "ㅋㅋ", current_buffer_id=11)
+        self.assertEqual(text, "ㅋㅋ\nㅋㅋ")
 
     def test_appends_current_message_when_it_was_not_buffered(self) -> None:
         # e.g. a mention/reply on a channel with remember disabled: the
         # current message never made it into the buffer, so `recent` won't
         # contain it and it must still be appended.
         client = self.make_client(context_messages=3)
-        recent = [_message("이전 대화")]
+        recent = [_message("이전 대화", id=5)]
         text = client._retrieval_query_text(recent, "@hixbot 뭐해")
         self.assertEqual(text, "이전 대화\n@hixbot 뭐해")
 

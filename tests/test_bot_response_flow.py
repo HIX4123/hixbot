@@ -83,7 +83,7 @@ class BotResponseFlowTests(unittest.IsolatedAsyncioTestCase):
         client.decision_logger = logging.getLogger("test.decision_log")
         client.reply_calls = 0
 
-        async def fake_build_reply(message, guild_id, channel_id, content):
+        async def fake_build_reply(message, guild_id, channel_id, content, current_buffer_id=None):
             client.reply_calls += 1
             return "응답"
 
