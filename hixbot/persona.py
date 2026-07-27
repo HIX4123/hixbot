@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from .models import BufferedMessage
-from .prompts import build_persona_update_messages
+from .prompts import NO_PERSONA_UPDATE_TOKEN, build_persona_update_messages, matches_sentinel
 from .providers import ChatProvider
 from .storage import SQLiteStore
 
@@ -24,7 +24,7 @@ class PersonaProfileUpdater:
             max_tokens=700,
         )
         profile = result.content.strip()
-        if profile == "NO_PERSONA_UPDATE":
+        if matches_sentinel(profile, NO_PERSONA_UPDATE_TOKEN):
             return False
         self.store.save_persona_profile(
             profile,

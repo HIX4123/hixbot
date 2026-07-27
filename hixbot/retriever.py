@@ -13,9 +13,17 @@ except ImportError:  # pragma: no cover
 
 
 class QdrantRetriever:
-    def __init__(self, base_url: str, collection_prefix: str) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        collection_prefix: str,
+        timeout_seconds: int = 10,
+        health_timeout_seconds: int = 10,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.collection_prefix = collection_prefix
+        self.timeout_seconds = timeout_seconds
+        self.health_timeout_seconds = health_timeout_seconds
 
     def collection_name(self, guild_id: int) -> str:
         return f"{self.collection_prefix}_{guild_id}"
@@ -24,7 +32,7 @@ class QdrantRetriever:
         if aiohttp is None:
             return HealthStatus("qdrant", False, "aiohttp is not installed")
         try:
-            timeout = aiohttp.ClientTimeout(total=5)
+            timeout = aiohttp.ClientTimeout(total=self.health_timeout_seconds)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(f"{self.base_url}/collections") as response:
                     response.raise_for_status()
@@ -35,13 +43,41 @@ class QdrantRetriever:
     async def ensure_collection(self, guild_id: int, vector_size: int) -> None:
         if aiohttp is None:
             raise RuntimeError("aiohttp is not installed")
-        payload = {"vectors": {"size": vector_size, "distance": "Cosine"}}
-        timeout = aiohttp.ClientTimeout(total=10)
+        collection = self.collection_name(guild_id)
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(f"{self.base_url}/collections/{collection}") as response:
+                if response.status == 200:
+                    data = await response.json()
+                    existing_size = (
+                        (data.get("result") or {})
+                        .get("config", {})
+                        .get("params", {})
+                        .get("vectors", {})
+                        .get("size")
+                    )
+                    if existing_size is not None and existing_size != vector_size:
+                        raise RuntimeError(
+                            f"Qdrant collection {collection} already stores "
+                            f"{existing_size}-dim vectors, but the embedding "
+                            f"provider just returned {vector_size} dims "
+                            "(did OLLAMA_EMBED_MODEL change?). Refusing to "
+                            "index into a mismatched collection."
+                        )
+                    return
+                if response.status != 404:
+                    response.raise_for_status()
+
+            payload = {"vectors": {"size": vector_size, "distance": "Cosine"}}
             async with session.put(
-                f"{self.base_url}/collections/{self.collection_name(guild_id)}",
+                f"{self.base_url}/collections/{collection}",
                 json=payload,
             ) as response:
+                if response.status == 409:
+                    # Created concurrently between the GET above and this
+                    # PUT. The next call's GET will catch a genuine
+                    # dimension mismatch, so this race isn't a real error.
+                    return
                 response.raise_for_status()
 
     async def upsert(self, guild_id: int, chunks: list[tuple[WikiChunk, list[float]]]) -> int:
@@ -65,7 +101,7 @@ class QdrantRetriever:
                 }
             )
         payload = {"points": points}
-        timeout = aiohttp.ClientTimeout(total=30)
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.put(
                 f"{self.base_url}/collections/{self.collection_name(guild_id)}/points",
@@ -75,7 +111,32 @@ class QdrantRetriever:
                 response.raise_for_status()
         return len(points)
 
-    async def search(self, guild_id: int, vector: list[float], *, limit: int = 5) -> list[RetrievedChunk]:
+    async def delete_points(self, guild_id: int, chunk_ids: list[str]) -> int:
+        if aiohttp is None:
+            raise RuntimeError("aiohttp is not installed")
+        if not chunk_ids:
+            return 0
+        point_ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, chunk_id)) for chunk_id in chunk_ids]
+        payload = {"points": point_ids}
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                f"{self.base_url}/collections/{self.collection_name(guild_id)}/points/delete",
+                params={"wait": "true"},
+                json=payload,
+            ) as response:
+                if response.status == 404:
+                    return 0
+                response.raise_for_status()
+        return len(point_ids)
+
+    async def search(
+        self,
+        guild_id: int,
+        vector: list[float],
+        *,
+        limit: int = 5,
+    ) -> list[RetrievedChunk]:
         if aiohttp is None:
             raise RuntimeError("aiohttp is not installed")
         payload = {
@@ -83,7 +144,7 @@ class QdrantRetriever:
             "limit": limit,
             "with_payload": True,
         }
-        timeout = aiohttp.ClientTimeout(total=10)
+        timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
                 f"{self.base_url}/collections/{self.collection_name(guild_id)}/points/search",
@@ -133,3 +194,6 @@ class WikiIndexer:
         vector = await self.embeddings.embed(chunk.text)
         await self.retriever.ensure_collection(chunk.guild_id, len(vector))
         return await self.retriever.upsert(chunk.guild_id, [(chunk, vector)])
+
+    async def delete_chunks(self, guild_id: int, chunk_ids: list[str]) -> int:
+        return await self.retriever.delete_points(guild_id, chunk_ids)

@@ -4,6 +4,23 @@ from .models import BufferedMessage, ChatTurn
 from .wiki import format_retrieved_context
 
 
+STAY_QUIET_TOKEN = "[stay quiet]"
+NO_SUMMARY_TOKEN = "NO_SUMMARY"
+NO_PERSONA_UPDATE_TOKEN = "NO_PERSONA_UPDATE"
+
+# Characters an LLM might wrap a sentinel token in that don't change its
+# meaning: whitespace, trailing punctuation, quotes, and markdown emphasis.
+_SENTINEL_STRIP_CHARS = " \t\r\n.!?~　\"'`*_"
+
+
+def matches_sentinel(text: str, token: str) -> bool:
+    """Compare an LLM response against a sentinel token, tolerant of case
+    and of common ways a model might dress it up (quotes, **bold**,
+    trailing punctuation) without changing what it means."""
+    normalized = text.strip(_SENTINEL_STRIP_CHARS)
+    return normalized.lower() == token.lower()
+
+
 PERSONA_SYSTEM_PROMPT = """You are Hixbot, a Korean Discord bot with one global personality across every server.
 Act like a playful meme-friendly gaming friend: quick, lightly chaotic, and easy to banter with.
 Use Korean by default. Keep replies short enough for Discord and prefer natural chat over formal assistant prose.
@@ -37,7 +54,7 @@ Recent channel context:
 Current message from {current_author}:
 {current_message}
 
-Reply naturally as Hixbot. If it is better to stay quiet, answer with exactly: [stay quiet]"""
+Reply naturally as Hixbot. If it is better to stay quiet, answer with exactly: {STAY_QUIET_TOKEN}"""
     return [
         ChatTurn("system", PERSONA_SYSTEM_PROMPT),
         ChatTurn("user", user_prompt),
@@ -52,7 +69,7 @@ def build_summary_messages(messages: list[BufferedMessage]) -> list[ChatTurn]:
     prompt = f"""Summarize the following Discord conversation into a server Wiki update.
 Write in Korean. Keep durable facts, recurring jokes, game preferences, plans, and useful server context.
 Do not include raw message logs. Do not include sensitive personal information.
-If there is no durable information worth remembering, answer exactly: NO_SUMMARY
+If there is no durable information worth remembering, answer exactly: {NO_SUMMARY_TOKEN}
 
 Conversation:
 {transcript}"""
@@ -70,7 +87,7 @@ def build_history_learn_messages(messages: list[BufferedMessage]) -> list[ChatTu
     prompt = f"""Summarize this older Discord history batch into a server Wiki learning update.
 Write in Korean. Keep durable server culture, recurring jokes, game preferences, plans, relationships between topics, and useful context.
 Do not include raw message logs. Do not include sensitive personal information.
-Prefer concise Markdown bullet points. If there is no durable information worth remembering, answer exactly: NO_SUMMARY
+Prefer concise Markdown bullet points. If there is no durable information worth remembering, answer exactly: {NO_SUMMARY_TOKEN}
 
 Older conversation batch:
 {transcript}"""
@@ -100,7 +117,7 @@ Write in Korean Markdown, 1200 characters or less.
 Do not store raw message logs, long quotes, sensitive personal information, account details, locations, contact info, or private one-off facts.
 Do not turn the profile into instructions to impersonate a specific user.
 Keep safety boundaries: no hateful, sexual, harassing, or personally insulting style rules.
-If this batch gives no useful persona signal, answer exactly: NO_PERSONA_UPDATE
+If this batch gives no useful persona signal, answer exactly: {NO_PERSONA_UPDATE_TOKEN}
 
 Existing global Hixbot persona profile:
 {current_profile}

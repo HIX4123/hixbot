@@ -6,11 +6,18 @@ from datetime import datetime, timezone
 from typing import Literal
 
 from .config import Settings
+from .decision_log import configure_decision_logger, log_event
 from .learning import LearnChannelSource, LearnChannelUnavailable, LearnRunConfig, LearnRunner
-from .models import BufferedMessage, LearnSourceMessage
+from .models import BufferedMessage, LearnSourceMessage, RetrievedChunk
 from .persona import PersonaProfileUpdater
 from .policy import ResponsePolicyEngine
-from .prompts import build_reply_messages, build_summary_messages
+from .prompts import (
+    NO_SUMMARY_TOKEN,
+    STAY_QUIET_TOKEN,
+    build_reply_messages,
+    build_summary_messages,
+    matches_sentinel,
+)
 from .providers import build_chat_provider, build_embedding_provider
 from .retriever import QdrantRetriever, WikiIndexer
 from .response_judge import ResponseJudge
@@ -49,10 +56,16 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         self.chat = build_chat_provider(settings)
         self.embeddings = build_embedding_provider(settings)
         self.wiki = WikiManager(settings.data_dir)
-        self.retriever = QdrantRetriever(settings.qdrant_url, settings.qdrant_collection_prefix)
+        self.retriever = QdrantRetriever(
+            settings.qdrant_url,
+            settings.qdrant_collection_prefix,
+            timeout_seconds=settings.qdrant_timeout_seconds,
+            health_timeout_seconds=settings.llm_health_timeout_seconds,
+        )
         self.indexer = WikiIndexer(self.wiki, self.retriever, self.embeddings)
         self.persona_updater = PersonaProfileUpdater(store=self.store, chat=self.chat)
-        self.response_judge = ResponseJudge(chat=self.chat)
+        self.decision_logger = configure_decision_logger(settings.decision_log_path)
+        self.response_judge = ResponseJudge(chat=self.chat, decision_logger=self.decision_logger)
         self.policy_engine = ResponsePolicyEngine()
         self._summary_task: asyncio.Task[None] | None = None
         self._learn_tasks: dict[int, asyncio.Task[None]] = {}
@@ -94,8 +107,9 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
             return
         if not policy.observe_enabled:
             return
+        current_buffer_id: int | None = None
         if policy.remember_enabled and content:
-            self.store.append_buffer_message(
+            current_buffer_id = self.store.append_buffer_message(
                 guild_id=guild_id,
                 channel_id=channel_id,
                 author_id=int(message.author.id),
@@ -117,15 +131,31 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
             bot_mentioned=bot_mentioned,
             replied_to_bot=replied_to_bot,
             has_recent_context=self._has_recent_response_context(recent_for_judge, now=current_ts),
+            judge_cooldown_seconds=self.settings.response_judge_cooldown_seconds,
             now=current_ts,
         )
+        log_event(
+            self.decision_logger,
+            "gate",
+            guild_id=guild_id,
+            channel_id=channel_id,
+            reason=decision.reason,
+            needs_judgment=decision.needs_judgment,
+        )
         if decision.needs_judgment:
+            self.policy_engine.record_judgment_attempt(
+                guild_id=guild_id,
+                channel_id=channel_id,
+                now=current_ts,
+            )
             persona_profile = self.store.get_persona_profile()
             should_respond = await self.response_judge.should_respond(
                 recent_messages=recent_for_judge,
                 persona_profile=persona_profile.profile_markdown if persona_profile else None,
                 current_author=message.author.display_name,
                 current_message=content,
+                guild_id=guild_id,
+                channel_id=channel_id,
             )
             if not should_respond:
                 return
@@ -134,8 +164,10 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
 
         try:
             async with message.channel.typing():
-                reply = await self._build_reply(message, guild_id, channel_id, content)
-            if reply.lower().strip() == "[stay quiet]":
+                reply = await self._build_reply(
+                    message, guild_id, channel_id, content, current_buffer_id
+                )
+            if matches_sentinel(reply, STAY_QUIET_TOKEN):
                 return
             reply = reply[: self.settings.max_response_chars]
             await message.channel.send(
@@ -158,18 +190,44 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         guild_id: int,
         channel_id: int,
         content: str,
+        current_buffer_id: int | None = None,
     ) -> str:
         recent = self.store.recent_messages(
             guild_id,
             channel_id,
             limit=self.settings.max_context_messages,
         )
+        retrieval_error: str | None = None
         try:
-            query_vector = await self.embeddings.embed(content)
+            query_text = self._retrieval_query_text(recent, content, current_buffer_id)
+            query_vector = await self.embeddings.embed(query_text)
             retrieved = await self.retriever.search(guild_id, query_vector, limit=5)
         except Exception as exc:
             LOGGER.warning("Wiki retrieval failed: %s", exc)
             retrieved = []
+            retrieval_error = str(exc)
+        filtered = self._filter_retrieved_chunks(retrieved)
+        accepted = {id(item) for item in filtered}
+        log_event(
+            self.decision_logger,
+            "retrieval",
+            guild_id=guild_id,
+            channel_id=channel_id,
+            error=retrieval_error,
+            candidates=[
+                {
+                    "heading": item.chunk.heading,
+                    "score": item.score,
+                    # Derived from the same filter used below, not a
+                    # separately reimplemented threshold check, so this
+                    # can't silently drift out of sync with what actually
+                    # got injected.
+                    "injected": id(item) in accepted,
+                }
+                for item in retrieved
+            ],
+        )
+        retrieved = filtered
         persona_profile = self.store.get_persona_profile()
         messages = build_reply_messages(
             recent_messages=recent,
@@ -180,6 +238,40 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         )
         result = await self.chat.complete(messages, temperature=0.8, max_tokens=512)
         return result.content
+
+    def _filter_retrieved_chunks(self, retrieved: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        threshold = self.settings.retrieval_score_threshold
+        return [item for item in retrieved if item.score >= threshold]
+
+    def _retrieval_query_text(
+        self,
+        recent: list[BufferedMessage],
+        current_message: str,
+        current_buffer_id: int | None = None,
+    ) -> str:
+        """Build the text embedded for Wiki retrieval. A short reactive
+        message like "ㅋㅋ" or "ㅇㅇ" embeds to a near-meaningless vector on
+        its own, so fold in a bit of recent channel context to give the
+        search something to actually match against.
+
+        `recent` was already fetched after the current message was appended
+        to the buffer (see on_message), so its last entry is usually the
+        current message itself (identified by `current_buffer_id`, the row
+        id returned from that append). Drop that entry before folding
+        `current_message` back in, or it ends up duplicated in the query —
+        and grab one extra candidate up front so dropping it still leaves
+        a full window of real context instead of one short."""
+        window = self.settings.retrieval_query_context_messages
+        if window <= 0:
+            context_entries: list[BufferedMessage] = []
+        else:
+            candidates = recent[-(window + 1) :]
+            if candidates and current_buffer_id is not None and candidates[-1].id == current_buffer_id:
+                candidates = candidates[:-1]
+            context_entries = candidates[-window:]
+        context_texts = [entry.content for entry in context_entries if entry.content.strip()]
+        context_texts.append(current_message)
+        return "\n".join(context_texts)
 
     def _recent_response_context(
         self,
@@ -230,18 +322,47 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         )
         summary = result.content.strip()
         max_id = max(message.id for message in messages)
-        if summary != "NO_SUMMARY":
+        if not matches_sentinel(summary, NO_SUMMARY_TOKEN):
             channel_ids = {message.channel_id for message in messages}
-            self.wiki.append_summary(guild_id, summary, channel_ids=channel_ids)
+            chunk = self.wiki.append_summary(guild_id, summary, channel_ids=channel_ids)
             try:
-                await self.indexer.reindex_guild(guild_id)
+                await self.indexer.index_chunk(chunk)
             except Exception as exc:
-                LOGGER.warning("Wiki reindex failed: %s", exc)
+                LOGGER.warning("Wiki index failed: %s", exc)
         try:
             await self.persona_updater.update_from_messages(messages)
         except Exception as exc:
             LOGGER.warning("Persona profile update failed during summary: %s", exc)
         self.store.mark_summarized(guild_id, max_id)
+
+    async def _wiki_delete(self, guild_id: int, target: str) -> tuple[list[str], bool]:
+        """Returns (deleted_chunk_ids, vector_delete_ok). The Markdown
+        deletion always happens; vector_delete_ok is False if the matching
+        Qdrant points couldn't be removed, so the caller can tell the user
+        instead of silently reporting success while the vectors are still
+        live and searchable."""
+        deleted_ids = self.wiki.delete(guild_id, target)
+        vector_delete_ok = True
+        try:
+            await self.indexer.delete_chunks(guild_id, deleted_ids)
+        except Exception as exc:
+            LOGGER.warning("Wiki vector delete failed: %s", exc)
+            vector_delete_ok = False
+        return deleted_ids, vector_delete_ok
+
+    async def _wiki_reindex(self, guild_id: int) -> int:
+        """Re-embed every chunk in the guild's Wiki and upsert it to
+        Qdrant. Summaries are indexed incrementally as they're written
+        (see _summarize_guild), so this isn't on the hot path anymore —
+        it's a manual recovery lever for when the two stores drift apart
+        (a failed index_chunk call, a chunk_id changing after a delete
+        rewrites the file, etc.).
+
+        Note: this only upserts chunks that currently exist in the
+        Markdown file. It does not delete Qdrant points for chunks that no
+        longer exist there — a failed _wiki_delete (see vector_delete_ok)
+        leaves an orphaned point that reindexing alone can't clean up."""
+        return await self.indexer.reindex_guild(guild_id)
 
     def _register_commands(self) -> None:
         hix = app_commands.Group(name="hix", description="Hixbot controls")
@@ -455,18 +576,55 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
                 await interaction.response.send_message("서버에서만 사용할 수 있어요.", ephemeral=True)
                 return
             await interaction.response.defer(ephemeral=True)
-            deleted = self.wiki.delete(int(interaction.guild.id), target)
-            try:
-                await self.indexer.reindex_guild(int(interaction.guild.id))
-            except Exception as exc:
-                LOGGER.warning("Wiki reindex after delete failed: %s", exc)
+            guild_id = int(interaction.guild.id)
+            deleted_ids, vector_delete_ok = await self._wiki_delete(guild_id, target)
             self.store.append_audit(
-                guild_id=int(interaction.guild.id),
+                guild_id=guild_id,
                 actor_id=int(interaction.user.id),
                 action="wiki_delete",
-                detail=f"target={target} deleted={deleted}",
+                detail=f"target={target} deleted={len(deleted_ids)} vector_delete_ok={vector_delete_ok}",
             )
-            await interaction.followup.send(f"{deleted}개 Wiki 항목을 삭제했어요.", ephemeral=True)
+            message = f"{len(deleted_ids)}개 Wiki 항목을 삭제했어요."
+            if not vector_delete_ok:
+                # /hix wiki reindex only upserts current chunks, it doesn't
+                # purge points for chunks that no longer exist — so it
+                # can't fix this on its own. Point at status instead of
+                # promising a command that won't actually remove the
+                # orphaned vector.
+                message += (
+                    " 다만 검색 인덱스에서는 못 지웠어요 — 지운 항목이 당분간 계속"
+                    " 검색·인용될 수 있어요. `/hix status`로 Qdrant 연결을 확인하고,"
+                    " 그래도 계속 나타나면 Qdrant에서 직접 정리가 필요해요."
+                )
+            await interaction.followup.send(message, ephemeral=True)
+
+        @wiki.command(
+            name="reindex",
+            description="Re-embed the whole server Wiki (recovery tool; use if search results look stale).",
+        )
+        @app_commands.default_permissions(manage_guild=True)
+        async def wiki_reindex(interaction: "discord.Interaction") -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("서버에서만 사용할 수 있어요.", ephemeral=True)
+                return
+            await interaction.response.defer(ephemeral=True)
+            guild_id = int(interaction.guild.id)
+            try:
+                count = await self._wiki_reindex(guild_id)
+            except Exception as exc:
+                LOGGER.warning("Wiki reindex failed: %s", exc)
+                await interaction.followup.send(
+                    "재색인에 실패했어요. Qdrant/Ollama 상태를 `/hix status`로 확인해 주세요.",
+                    ephemeral=True,
+                )
+                return
+            self.store.append_audit(
+                guild_id=guild_id,
+                actor_id=int(interaction.user.id),
+                action="wiki_reindex",
+                detail=f"chunks={count}",
+            )
+            await interaction.followup.send(f"Wiki 항목 {count}개를 다시 색인했어요.", ephemeral=True)
 
         @persona.command(name="status", description="Show the global Hixbot persona profile.")
         async def persona_status(interaction: "discord.Interaction") -> None:

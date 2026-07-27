@@ -21,7 +21,7 @@ class WikiManagerTests(unittest.TestCase):
             self.assertEqual(len(chunks), 1)
             self.assertEqual(chunks[0].id, chunk.id)
             deleted = wiki.delete(123, chunk.id)
-            self.assertEqual(deleted, 1)
+            self.assertEqual(deleted, [chunk.id])
             self.assertEqual(wiki.chunks(123), [])
 
     def test_format_context(self) -> None:

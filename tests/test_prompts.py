@@ -3,7 +3,15 @@ from __future__ import annotations
 import unittest
 
 from hixbot.models import BufferedMessage
-from hixbot.prompts import build_persona_update_messages, build_reply_messages, build_response_judge_messages
+from hixbot.prompts import (
+    NO_PERSONA_UPDATE_TOKEN,
+    NO_SUMMARY_TOKEN,
+    STAY_QUIET_TOKEN,
+    build_persona_update_messages,
+    build_reply_messages,
+    build_response_judge_messages,
+    matches_sentinel,
+)
 
 
 class PromptTests(unittest.TestCase):
@@ -71,6 +79,35 @@ class PromptTests(unittest.TestCase):
         self.assertIn("RESPOND or STAY_QUIET", messages[1].content)
         self.assertIn("lone remark", messages[1].content)
         self.assertIn("Global Hixbot persona profile", messages[1].content)
+
+
+class MatchesSentinelTests(unittest.TestCase):
+    def test_exact_match(self) -> None:
+        self.assertTrue(matches_sentinel("NO_SUMMARY", NO_SUMMARY_TOKEN))
+
+    def test_case_insensitive(self) -> None:
+        self.assertTrue(matches_sentinel("no_summary", NO_SUMMARY_TOKEN))
+
+    def test_tolerates_surrounding_whitespace_and_trailing_punctuation(self) -> None:
+        self.assertTrue(matches_sentinel("  NO_SUMMARY.\n", NO_SUMMARY_TOKEN))
+        self.assertTrue(matches_sentinel("NO_PERSONA_UPDATE!", NO_PERSONA_UPDATE_TOKEN))
+
+    def test_tolerates_quotes_and_markdown_emphasis(self) -> None:
+        self.assertTrue(matches_sentinel('"NO_SUMMARY"', NO_SUMMARY_TOKEN))
+        self.assertTrue(matches_sentinel("**NO_SUMMARY**", NO_SUMMARY_TOKEN))
+        self.assertTrue(matches_sentinel("`NO_SUMMARY`", NO_SUMMARY_TOKEN))
+        self.assertTrue(matches_sentinel("**[stay quiet]**", STAY_QUIET_TOKEN))
+
+    def test_rejects_real_content(self) -> None:
+        self.assertFalse(matches_sentinel("오늘은 발로란트 얘기가 많았다.", NO_SUMMARY_TOKEN))
+        self.assertFalse(matches_sentinel("그래 갈게", STAY_QUIET_TOKEN))
+
+    def test_rejects_content_that_merely_starts_with_the_token(self) -> None:
+        # Stripping is boundary-only: a real summary that happens to start
+        # with the token text should not be swallowed as a false match.
+        self.assertFalse(
+            matches_sentinel("NO_SUMMARY라는 말이 유행했다.", NO_SUMMARY_TOKEN)
+        )
 
 
 if __name__ == "__main__":
