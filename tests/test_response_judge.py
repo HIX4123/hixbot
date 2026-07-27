@@ -1,9 +1,18 @@
 from __future__ import annotations
 
+import json
 import unittest
 
 from hixbot.models import BufferedMessage, ChatResult
 from hixbot.response_judge import ResponseJudge
+
+
+class CapturingLogger:
+    def __init__(self) -> None:
+        self.records: list[str] = []
+
+    def info(self, msg: str, *args: object, **kwargs: object) -> None:
+        self.records.append(msg)
 
 
 class FakeChat:
@@ -90,6 +99,55 @@ class ResponseJudgeTests(unittest.IsolatedAsyncioTestCase):
                 current_message="음",
             )
         self.assertFalse(result)
+
+    async def test_logs_verdict_latency_and_provider(self) -> None:
+        logger = CapturingLogger()
+        judge = ResponseJudge(chat=FakeChat("RESPOND"), decision_logger=logger)
+        await judge.should_respond(
+            recent_messages=make_context(),
+            persona_profile=None,
+            current_author="a",
+            current_message="같이 할까?",
+            guild_id=1,
+            channel_id=2,
+        )
+        self.assertEqual(len(logger.records), 1)
+        payload = json.loads(logger.records[0])
+        self.assertEqual(payload["event"], "judge")
+        self.assertEqual(payload["guild_id"], 1)
+        self.assertEqual(payload["channel_id"], 2)
+        self.assertEqual(payload["verdict"], "RESPOND")
+        self.assertEqual(payload["provider"], "fake")
+        self.assertIsInstance(payload["latency_ms"], int)
+
+    async def test_logs_error_verdict_distinctly_from_a_genuine_stay_quiet(self) -> None:
+        # response_judge fails closed, so without this the log can't tell
+        # "the judge said no" apart from "the judge call itself broke" —
+        # exactly the ambiguity ROADMAP.md Phase 2.1 needs resolved before
+        # the gate can be tuned from real data.
+        logger = CapturingLogger()
+        judge = ResponseJudge(chat=FakeChat(fail=True), decision_logger=logger)
+        with self.assertLogs("hixbot.response_judge", level="WARNING"):
+            result = await judge.should_respond(
+                recent_messages=make_context(),
+                persona_profile=None,
+                current_author="a",
+                current_message="음",
+            )
+        self.assertFalse(result)
+        payload = json.loads(logger.records[0])
+        self.assertEqual(payload["verdict"], "ERROR")
+        self.assertIsNone(payload["provider"])
+
+    async def test_missing_decision_logger_is_a_no_op(self) -> None:
+        judge = ResponseJudge(chat=FakeChat("RESPOND"))
+        result = await judge.should_respond(
+            recent_messages=make_context(),
+            persona_profile=None,
+            current_author="a",
+            current_message="같이 할까?",
+        )
+        self.assertTrue(result)
 
 
 if __name__ == "__main__":

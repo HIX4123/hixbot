@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import logging
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 from hixbot.bot import HixbotClient
 from hixbot.policy import ResponsePolicyEngine
@@ -61,7 +62,13 @@ class BotResponseFlowTests(unittest.IsolatedAsyncioTestCase):
 
     def make_client(self, store: SQLiteStore, judge: FakeResponseJudge) -> HixbotClient:
         client = object.__new__(HixbotClient)
-        client.user = SimpleNamespace(id=999)
+        # discord.Client.user is a read-only property when discord.py is
+        # installed, so it can't be set as a plain instance attribute.
+        user_patcher = patch.object(
+            HixbotClient, "user", new_callable=PropertyMock, return_value=SimpleNamespace(id=999)
+        )
+        user_patcher.start()
+        self.addCleanup(user_patcher.stop)
         client.store = store
         client.settings = SimpleNamespace(
             max_response_chars=1800,
@@ -69,9 +76,11 @@ class BotResponseFlowTests(unittest.IsolatedAsyncioTestCase):
             response_context_min_messages=3,
             response_context_min_authors=2,
             response_judge_max_context_messages=8,
+            response_judge_cooldown_seconds=0,
         )
         client.policy_engine = ResponsePolicyEngine()
         client.response_judge = judge
+        client.decision_logger = logging.getLogger("test.decision_log")
         client.reply_calls = 0
 
         async def fake_build_reply(message, guild_id, channel_id, content):

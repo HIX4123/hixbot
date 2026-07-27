@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import hixbot.bot as bot_module
 from hixbot.bot import HixbotClient
@@ -40,6 +41,17 @@ class FakeResponseJudge:
     async def should_respond(self, **kwargs):
         self.calls += 1
         return self.result
+
+
+class CapturingLogger:
+    def __init__(self) -> None:
+        self.records: list[str] = []
+
+    def info(self, msg, *args, **kwargs) -> None:
+        self.records.append(msg)
+
+    def events(self) -> list[dict]:
+        return [json.loads(record) for record in self.records]
 
 
 class FakeTyping:
@@ -89,18 +101,28 @@ class BotResponsePolicyTests(unittest.IsolatedAsyncioTestCase):
             response_context_min_messages=3,
             response_context_min_authors=2,
             response_judge_max_context_messages=8,
+            response_judge_cooldown_seconds=0,
+            retrieval_score_threshold=0.5,
+            retrieval_query_context_messages=3,
         )
         client.store = SQLiteStore(
             Path(tmp) / "hixbot.sqlite3",
             message_ttl_seconds=600,
             default_cooldown_seconds=45,
         )
-        client.user = SimpleNamespace(id=999)
+        # discord.Client.user is a read-only property when discord.py is
+        # installed, so it can't be set as a plain instance attribute.
+        user_patcher = patch.object(
+            HixbotClient, "user", new_callable=PropertyMock, return_value=SimpleNamespace(id=999)
+        )
+        user_patcher.start()
+        self.addCleanup(user_patcher.stop)
         client.chat = FakeChat()
         client.embeddings = FakeEmbeddings()
         client.retriever = FakeRetriever()
         client.response_judge = FakeResponseJudge(judge_result)
         client.policy_engine = ResponsePolicyEngine()
+        client.decision_logger = CapturingLogger()
         return client
 
     async def test_non_candidate_does_not_call_judge_or_reply_model(self) -> None:
@@ -114,6 +136,10 @@ class BotResponsePolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.response_judge.calls, 0)
             self.assertEqual(client.chat.calls, 0)
             self.assertEqual(channel.sent, [])
+            gate_events = [e for e in client.decision_logger.events() if e["event"] == "gate"]
+            self.assertEqual(len(gate_events), 1)
+            self.assertEqual(gate_events[0]["reason"], "not enough recent context")
+            self.assertFalse(gate_events[0]["needs_judgment"])
             client.store.close()
 
     async def test_semantic_candidate_responds_when_judge_allows(self) -> None:
@@ -149,6 +175,13 @@ class BotResponsePolicyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.response_judge.calls, 1)
             self.assertEqual(client.chat.calls, 1)
             self.assertEqual(channel.sent, ["짧게 끼어들기"])
+            events = client.decision_logger.events()
+            gate_events = [e for e in events if e["event"] == "gate"]
+            self.assertEqual(gate_events[0]["reason"], "semantic judgment")
+            self.assertTrue(gate_events[0]["needs_judgment"])
+            retrieval_events = [e for e in events if e["event"] == "retrieval"]
+            self.assertEqual(len(retrieval_events), 1)
+            self.assertEqual(retrieval_events[0]["candidates"], [])
             client.store.close()
 
     async def test_semantic_candidate_stays_quiet_when_judge_rejects(self) -> None:

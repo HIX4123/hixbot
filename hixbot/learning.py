@@ -7,7 +7,7 @@ from typing import Protocol, Sequence
 
 from .models import BufferedMessage, LearnSourceMessage
 from .persona import PersonaProfileUpdater
-from .prompts import build_history_learn_messages
+from .prompts import NO_SUMMARY_TOKEN, build_history_learn_messages, matches_sentinel
 from .providers import ChatProvider
 from .retriever import WikiIndexer
 from .storage import SQLiteStore
@@ -154,7 +154,7 @@ class LearnRunner:
             )
             summary = result.content.strip()
             wrote_summary = False
-            if summary != "NO_SUMMARY":
+            if not matches_sentinel(summary, NO_SUMMARY_TOKEN):
                 chunk = self.wiki.append_history_summary(
                     guild_id,
                     summary,

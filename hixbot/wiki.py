@@ -104,7 +104,9 @@ class WikiManager:
             chunks.append(self._chunk_from_parts(guild_id, current_heading, body, str(path)))
         return chunks
 
-    def delete(self, guild_id: int, target: str) -> int:
+    def delete(self, guild_id: int, target: str) -> list[str]:
+        """Delete matching Wiki entries and return the deleted chunk IDs,
+        so callers can also remove the corresponding vectors from Qdrant."""
         target = target.strip().lower()
         if not target:
             raise ValueError("target must not be empty")
@@ -113,10 +115,9 @@ class WikiManager:
         output: list[str] = []
         current: list[str] = []
         current_heading: str | None = None
-        deleted = 0
+        deleted_ids: list[str] = []
 
         def flush() -> None:
-            nonlocal deleted
             if not current:
                 return
             heading_text = current_heading or ""
@@ -124,7 +125,7 @@ class WikiManager:
             chunk_id = self._chunk_id(guild_id, heading_text, body)
             should_delete = target in heading_text.lower() or target == chunk_id
             if should_delete:
-                deleted += 1
+                deleted_ids.append(chunk_id)
             else:
                 output.extend(current)
 
@@ -142,7 +143,7 @@ class WikiManager:
 
         text = "\n".join(output).rstrip() + "\n\n"
         path.write_text(text, encoding="utf-8")
-        return deleted
+        return deleted_ids
 
     def _chunk_from_parts(self, guild_id: int, heading: str, text: str, path: str) -> WikiChunk:
         return WikiChunk(

@@ -8,6 +8,7 @@ from .models import ChannelPolicy, ResponseDecision
 @dataclass
 class ResponsePolicyEngine:
     channel_last_response_at: dict[tuple[int, int], int] = field(default_factory=dict)
+    channel_last_judgment_attempt_at: dict[tuple[int, int], int] = field(default_factory=dict)
 
     def decide(
         self,
@@ -21,6 +22,7 @@ class ResponsePolicyEngine:
         bot_mentioned: bool,
         replied_to_bot: bool,
         has_recent_context: bool = False,
+        judge_cooldown_seconds: int = 30,
         now: int,
     ) -> ResponseDecision:
         if author_is_bot:
@@ -48,7 +50,19 @@ class ResponsePolicyEngine:
             return ResponseDecision(False, "context unavailable")
         if not has_recent_context:
             return ResponseDecision(False, "not enough recent context")
+
+        # The judge LLM call is gated by its own cooldown, tracked
+        # independently from channel_last_response_at. That timestamp only
+        # advances on an actual reply, so a channel where the judge keeps
+        # saying "stay quiet" would otherwise call the judge on every single
+        # qualifying message with no throttle at all.
+        last_judgment = self.channel_last_judgment_attempt_at.get(key, 0)
+        if now - last_judgment < judge_cooldown_seconds:
+            return ResponseDecision(False, "judgment cooldown")
         return ResponseDecision(False, "semantic judgment", needs_judgment=True)
 
     def record_response(self, *, guild_id: int, channel_id: int, now: int) -> None:
         self.channel_last_response_at[(guild_id, channel_id)] = now
+
+    def record_judgment_attempt(self, *, guild_id: int, channel_id: int, now: int) -> None:
+        self.channel_last_judgment_attempt_at[(guild_id, channel_id)] = now

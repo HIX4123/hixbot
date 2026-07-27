@@ -113,6 +113,60 @@ class ResponsePolicyEngineTests(unittest.TestCase):
         self.assertTrue(decision.needs_judgment)
         self.assertEqual(decision.reason, "semantic judgment")
 
+    def test_repeated_stay_quiet_verdicts_do_not_call_judge_on_every_message(self) -> None:
+        # The judge cooldown must be tracked independently from the reply
+        # cooldown: record_response never fires when the judge keeps saying
+        # STAY_QUIET, so without its own clock the judge LLM would be
+        # called on every single qualifying message with no throttle.
+        engine = ResponsePolicyEngine()
+        policy = ChannelPolicy(True, True, True, 30)
+        first = engine.decide(
+            guild_id=1,
+            channel_id=2,
+            content="오늘 뭐하지",
+            author_is_bot=False,
+            channel_policy=policy,
+            is_muted=False,
+            bot_mentioned=False,
+            replied_to_bot=False,
+            has_recent_context=True,
+            judge_cooldown_seconds=20,
+            now=100,
+        )
+        self.assertTrue(first.needs_judgment)
+        engine.record_judgment_attempt(guild_id=1, channel_id=2, now=100)
+
+        soon_after = engine.decide(
+            guild_id=1,
+            channel_id=2,
+            content="그래서 뭐함",
+            author_is_bot=False,
+            channel_policy=policy,
+            is_muted=False,
+            bot_mentioned=False,
+            replied_to_bot=False,
+            has_recent_context=True,
+            judge_cooldown_seconds=20,
+            now=105,
+        )
+        self.assertFalse(soon_after.needs_judgment)
+        self.assertEqual(soon_after.reason, "judgment cooldown")
+
+        after_cooldown = engine.decide(
+            guild_id=1,
+            channel_id=2,
+            content="아직도 안 정함?",
+            author_is_bot=False,
+            channel_policy=policy,
+            is_muted=False,
+            bot_mentioned=False,
+            replied_to_bot=False,
+            has_recent_context=True,
+            judge_cooldown_seconds=20,
+            now=121,
+        )
+        self.assertTrue(after_cooldown.needs_judgment)
+
 
 if __name__ == "__main__":
     unittest.main()

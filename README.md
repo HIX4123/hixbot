@@ -23,6 +23,7 @@ Qdrant 검색을 기반으로 서버 단위 Markdown Wiki를 관리합니다.
   - `/hix wiki search`
   - `/hix wiki export`
   - `/hix wiki delete`
+  - `/hix wiki reindex`
   - `/hix persona status`
   - `/hix persona reset`
 
@@ -75,10 +76,13 @@ Wiki 작성 구조는 [docs/wiki-structure.md](docs/wiki-structure.md)에 정리
    - Command 범위: `applications.commands`
    - Privileged Gateway Intent: `MESSAGE CONTENT INTENT`
 
-7. 봇을 실행합니다.
+7. 봇을 실행합니다. `source .env`만으로는 `KEY=value` 형식의 파일이
+   자식 프로세스로 export되지 않으므로 `set -a`로 감싸줍니다.
 
    ```bash
+   set -a
    source .env
+   set +a
    python -m hixbot
    ```
 
@@ -105,6 +109,26 @@ Wiki 작성 구조는 [docs/wiki-structure.md](docs/wiki-structure.md)에 정리
 - `RESPONSE_CONTEXT_MIN_MESSAGES`: 일반 메시지 응답 판단에 필요한 최근 메시지 수이며 기본값은 `3`.
 - `RESPONSE_CONTEXT_MIN_AUTHORS`: 일반 메시지 응답 판단에 필요한 최근 작성자 수이며 기본값은 `2`.
 - `RESPONSE_JUDGE_MAX_CONTEXT_MESSAGES`: 판단용 LLM에 전달할 최근 맥락 최대 메시지 수이며 기본값은 `8`.
+- `RESPONSE_JUDGE_COOLDOWN_SECONDS`: 채널당 판단용 LLM을 다시 호출하기까지
+  최소 대기 시간이며 기본값은 `30`. 실제 응답 쿨다운(채널별 설정)과 별개로,
+  판단이 계속 "조용히 있기"로 나올 때도 메시지마다 판단 LLM이 호출되는 것을
+  막습니다.
+- `RETRIEVAL_SCORE_THRESHOLD`: 답장 생성 시 Wiki 검색 결과를 채택하는 최소
+  유사도 점수이며 기본값은 `0.5`. 이 값 미만인 결과는 무관한 내용으로 보고
+  버립니다.
+- `RETRIEVAL_QUERY_CONTEXT_MESSAGES`: 답장용 Wiki 검색 쿼리를 만들 때 현재
+  메시지와 함께 합칠 직전 채널 메시지 수이며 기본값은 `3`. "ㅋㅋ", "ㅇㅇ"
+  처럼 짧은 메시지 혼자로는 의미 있는 검색이 되지 않기 때문입니다.
+- `LLM_TIMEOUT_SECONDS`: Ollama/Gemini 채팅·임베딩 호출의 최대 대기 시간이며
+  기본값은 `60`. 느린 로컬 CPU 추론 환경이라면 늘려야 할 수 있습니다.
+- `LLM_HEALTH_TIMEOUT_SECONDS`: `/hix status`용 health check의 최대 대기
+  시간이며 기본값은 `10`. `LLM_TIMEOUT_SECONDS`와 별개로 짧게 유지해야
+  상태 확인이 느려지지 않습니다.
+- `QDRANT_TIMEOUT_SECONDS`: Qdrant 호출(검색/색인/삭제)의 최대 대기 시간이며
+  기본값은 `10`.
+- `DECISION_LOG_PATH`: 게이트 판단/판단 LLM 결과/Wiki 검색 후보를 한 줄에
+  JSON 객체 하나씩 기록하는 로그 파일 경로이며 기본값은 `{DATA_DIR}/decisions.log`.
+  Phase 2 튜닝에 쓰는 실측 데이터가 여기 쌓입니다.
 - `LEARN_BATCH_MESSAGES`: 과거 대화 학습 batch 크기이며 기본값은 `50`.
 - `LEARN_SLEEP_SECONDS`: 과거 대화 학습 batch 사이 대기 시간이며 기본값은 `60`.
 - `LEARN_HISTORY_TTL_SECONDS`: 과거 대화 학습 원문 TTL이며 기본값은 `21600`.

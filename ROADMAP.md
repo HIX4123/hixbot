@@ -9,7 +9,9 @@
 ## 현재 상태 요약
 
 - MVP는 완성되어 있고 핵심 로직(응답 판단, 학습 재개 커서 등)의 테스트는
-  탄탄한 편이지만, 배포/운영 관련 코드(Docker, CI, 로깅)는 없습니다.
+  탄탄한 편입니다. CI(GitHub Actions)와 게이트/판단/검색 결정 로깅은
+  Phase 1에서 추가했지만, Docker 같은 배포용 인프라는 아직 없습니다
+  (의도적 보류, Non-goals 참고).
 - 아직 상시 실사용 단계는 아니고, 로컬에서 가끔 켜서 테스트하는 수준입니다.
 - 목표는 포트폴리오가 아니라 **친구들과 실제로 쓰는 게임/잡담방 봇**으로
   키우는 것입니다.
@@ -25,44 +27,74 @@
 없는 상태로는 "왜 봇이 뜬금없는 소리를 하는지" 튜닝을 해도 원인을 특정할
 수 없습니다.
 
-## Phase 1 — 품질 튜닝의 전제 조건
+## Phase 1 — 품질 튜닝의 전제 조건 ✅ 완료 (2026-07-27)
 
 작은 작업들이라 한 세션에 묶어서 처리 가능합니다.
 
-- [ ] **Qdrant 삭제 버그 수정** — `/hix wiki delete`가 SQLite/Markdown에서만
+- [x] **Qdrant 삭제 버그 수정** — `/hix wiki delete`가 SQLite/Markdown에서만
       지우고 Qdrant 포인트는 남겨서, 삭제된 항목이 계속 검색·인용됩니다.
       프라이버시 약속과도 어긋나고, 지운 게 계속 답변에 섞이면 "왜 이상한
       말을 하는지" 진단 자체가 불가능해집니다.
-- [ ] **검색 결과 점수 하한 + 쿼리 벡터 개선** — 지금은 관련 없는 결과도
+      → `QdrantRetriever.delete_points` 신설(chunk_id → uuid5 결정론적
+      point id), `/hix wiki delete`에 연결.
+- [x] **검색 결과 점수 하한 + 쿼리 벡터 개선** — 지금은 관련 없는 결과도
       top-5를 그대로 주입하고, 현재 메시지 하나만으로 벡터 검색을 합니다.
       "ㅋㅋ", "ㅇㅇ" 같은 짧은 메시지가 무의미한 검색 결과를 끌어옵니다.
       봇이 뜬금없는 소리를 하는 가장 유력한 원인으로 추정됩니다.
-- [ ] **판단 LLM 호출 쿨다운 분리** — 지금은 "응답했을 때"만 쿨다운이
+      → 답장 생성 시 최근 메시지를 합쳐 쿼리 벡터를 만들고(현재 메시지
+      중복 방지 처리 포함), `RETRIEVAL_SCORE_THRESHOLD`로 결과를 거릅니다.
+      **기본값은 0.0** — `nomic-embed-text`의 실제 점수 분포를 모르는
+      상태에서 임의의 값(처음엔 0.5로 시작했다가 되돌림)을 넣으면 Wiki
+      컨텍스트가 항상 비어버릴 위험이 더 크다고 판단했습니다. 필터링 전
+      모든 후보를 heading+score로 로깅해두었으니, Phase 2.2에서 실측 후
+      값을 정합니다.
+- [x] **판단 LLM 호출 쿨다운 분리** — 지금은 "응답했을 때"만 쿨다운이
       갱신돼서, 봇이 계속 조용히 있기로 판단하면 메시지마다 로컬 LLM을
       호출합니다. GPU 상시 점유와 체감 응답 지연으로 이어집니다.
-- [ ] **요약 시 증분 인덱싱 전환** — 요약 1건마다 Wiki 전체를 재임베딩하는
+      → `RESPONSE_JUDGE_COOLDOWN_SECONDS`(기본 30초)로 판단 시도 자체에
+      별도 쿨다운을 겁니다. 로그에서 `"judgment cooldown"`을
+      `"not enough recent context"`와 구분해서 집계할 수 있어야
+      2.1에서 실제 병목이 뭔지 알 수 있습니다.
+- [x] **요약 시 증분 인덱싱 전환** — 요약 1건마다 Wiki 전체를 재임베딩하는
       대신 `learning.py`처럼 변경분만 인덱싱합니다.
-- [ ] **README 실행 절차 수정** — `source .env`가 실제로 환경변수를
+      → 다만 이 경로가 15분마다 markdown↔Qdrant를 암묵적으로 재동기화해주던
+      부작용도 함께 없앴습니다. 그 자가치유를 완전히 잃지 않도록 수동 복구
+      명령어 `/hix wiki reindex`를 새로 추가했습니다(색인이 어긋난 것 같을
+      때 운영자가 직접 실행).
+- [x] **README 실행 절차 수정** — `source .env`가 실제로 환경변수를
       export하지 않는 문제. `set -a`/`set +a`로 감싸거나 python-dotenv로
       교체합니다.
-- [ ] **센티널 토큰 매칭 통일** — `"NO_SUMMARY"`/`"NO_PERSONA_UPDATE"`는
+- [x] **센티널 토큰 매칭 통일** — `"NO_SUMMARY"`/`"NO_PERSONA_UPDATE"`는
       정확한 문자열 일치만 확인하는데, `"[stay quiet]"`만 대소문자/공백을
       normalize합니다. 로컬 모델이 `"NO_SUMMARY."`처럼 살짝 다르게 출력하면
       그대로 Wiki/페르소나 프로필에 저장돼 Phase 2에서 보게 될 데이터를
       오염시킵니다. 세 곳 모두 같은 방식으로 normalize합니다.
-- [ ] **LLM 호출 타임아웃을 Settings로 노출** — 현재 provider 생성자
+      → `matches_sentinel()`로 통일. 트레일링 구두점뿐 아니라 따옴표/굵게
+      같은 마크다운 장식도 벗겨내도록 넓혔습니다.
+- [x] **LLM 호출 타임아웃을 Settings로 노출** — 현재 provider 생성자
       기본값 60초, health check 5~8초, Qdrant retriever 5~30초가 전부
       코드에 하드코딩돼 있어 조정할 방법이 없습니다. 로컬 대형 모델이
       느려지는 상황(CPU 추론 등)에 대응하려면, 그리고 2.1의 판단 지연시간
       튜닝이 실제로 의미가 있으려면 env로 조정 가능해야 합니다.
-- [ ] **구조화 로깅 도입** — Phase 2 전체의 전제조건입니다. 파일로 남기고,
+      → `LLM_TIMEOUT_SECONDS`(본 호출)와 `LLM_HEALTH_TIMEOUT_SECONDS`(헬스
+      체크)를 분리했습니다. 본 호출 타임아웃을 늘려도 `/hix status`가
+      느려지지 않도록.
+- [x] **구조화 로깅 도입** — Phase 2 전체의 전제조건입니다. 파일로 남기고,
       최소한 아래를 채널 단위로 기록합니다.
   - 게이트 도달 메시지마다: 탈락/통과 단계(쿨다운/remember/최근 맥락 조건/
     판단 LLM), 판단 verdict, 지연시간, 사용된 provider
   - 답변 생성 시: 주입된 Wiki 청크 heading과 score
-- [ ] **CI에 테스트 연결** — GitHub Actions에서 `python -m unittest
-      discover -s tests` 실행. 의존성 없이 1초 이내로 끝나므로 진입장벽이
-      거의 없습니다.
+      → `DECISION_LOG_PATH`(기본 `{DATA_DIR}/decisions.log`)에 JSON
+      한 줄씩. 판단 실패(예외)는 `verdict: "ERROR"`로 별도 기록해서
+      실제 STAY_QUIET와 구분됩니다.
+- [x] **CI에 테스트 연결** — GitHub Actions에서 `python -m unittest
+      discover -s tests` 실행.
+      → 원래 "의존성 없이 실행 가능"이라 적었는데 틀렸습니다: 실제로
+      `aiohttp`/`discord.py`를 설치하고 돌려보니 `discord.Client.user`가
+      읽기 전용 property라서 `client.user = ...` 패턴을 쓰던 기존 테스트
+      6개가 깨졌습니다(그동안 의존성 없이만 돌려서 못 보고 있었던 겁니다).
+      `PropertyMock`으로 고쳤고, CI 워크플로우는 `pip install -e .`부터
+      실행합니다.
 
 ## Phase 2 — 대화 품질 튜닝
 

@@ -56,10 +56,17 @@ def _turns_to_payload(messages: Sequence[ChatTurn]) -> list[dict[str, str]]:
 class OllamaChatProvider:
     name = "ollama"
 
-    def __init__(self, base_url: str, model: str, timeout_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        timeout_seconds: int = 60,
+        health_timeout_seconds: int = 10,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.health_timeout_seconds = health_timeout_seconds
 
     async def complete(
         self,
@@ -91,7 +98,7 @@ class OllamaChatProvider:
     async def health(self) -> HealthStatus:
         _require_aiohttp()
         try:
-            timeout = aiohttp.ClientTimeout(total=5)
+            timeout = aiohttp.ClientTimeout(total=self.health_timeout_seconds)
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 async with session.get(f"{self.base_url}/api/tags") as response:
                     response.raise_for_status()
@@ -103,10 +110,17 @@ class OllamaChatProvider:
 class OllamaEmbeddingProvider:
     name = "ollama-embed"
 
-    def __init__(self, base_url: str, model: str, timeout_seconds: int = 60) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        model: str,
+        timeout_seconds: int = 60,
+        health_timeout_seconds: int = 10,
+    ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_seconds = timeout_seconds
+        self.health_timeout_seconds = health_timeout_seconds
 
     async def embed(self, text: str) -> list[float]:
         _require_aiohttp()
@@ -146,7 +160,9 @@ class OllamaEmbeddingProvider:
     async def health(self) -> HealthStatus:
         _require_aiohttp()
         try:
-            vector = await asyncio.wait_for(self.embed("health check"), timeout=8)
+            vector = await asyncio.wait_for(
+                self.embed("health check"), timeout=self.health_timeout_seconds
+            )
             return HealthStatus(self.name, True, f"dimension={len(vector)} model={self.model}")
         except Exception as exc:  # pragma: no cover - network dependent
             return HealthStatus(self.name, False, str(exc))
@@ -275,10 +291,19 @@ def _build_named_chat_provider(
     allow_missing: bool = False,
 ) -> ChatProvider | None:
     if name == "ollama":
-        return OllamaChatProvider(settings.ollama_base_url, settings.ollama_chat_model)
+        return OllamaChatProvider(
+            settings.ollama_base_url,
+            settings.ollama_chat_model,
+            timeout_seconds=settings.llm_timeout_seconds,
+            health_timeout_seconds=settings.llm_health_timeout_seconds,
+        )
     if name == "gemini":
         if settings.gemini_api_key:
-            return GeminiChatProvider(settings.gemini_api_key, settings.gemini_model)
+            return GeminiChatProvider(
+                settings.gemini_api_key,
+                settings.gemini_model,
+                timeout_seconds=settings.llm_timeout_seconds,
+            )
         if allow_missing:
             return None
         raise RuntimeError("GEMINI_API_KEY is required when PRIMARY_PROVIDER=gemini")
@@ -286,4 +311,9 @@ def _build_named_chat_provider(
 
 
 def build_embedding_provider(settings: Settings) -> EmbeddingProvider:
-    return OllamaEmbeddingProvider(settings.ollama_base_url, settings.ollama_embed_model)
+    return OllamaEmbeddingProvider(
+        settings.ollama_base_url,
+        settings.ollama_embed_model,
+        timeout_seconds=settings.llm_timeout_seconds,
+        health_timeout_seconds=settings.llm_health_timeout_seconds,
+    )
