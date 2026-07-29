@@ -93,6 +93,9 @@ class Settings:
     learn_sleep_seconds: int
     learn_history_ttl_seconds: int
     bot_message_log_ttl_seconds: int
+    dashboard_enabled: bool
+    dashboard_host: str
+    dashboard_port: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -153,6 +156,17 @@ class Settings:
             learn_sleep_seconds=_parse_int("LEARN_SLEEP_SECONDS", 60),
             learn_history_ttl_seconds=_parse_int("LEARN_HISTORY_TTL_SECONDS", 21600),
             bot_message_log_ttl_seconds=_parse_int("BOT_MESSAGE_LOG_TTL_SECONDS", 604800),
+            # Off by default: several of dashboard.py's panels (channel
+            # policies, mutes, audit log, learn jobs, wiki) call SQLiteStore
+            # methods that don't exist yet (see ROADMAP.md 2.5) and will
+            # 500. Flip this on once those gaps are closed.
+            dashboard_enabled=_parse_bool("DASHBOARD_ENABLED", False),
+            # Loopback by default: the dashboard has no auth and exposes
+            # destructive endpoints (persona/tone reset, wiki delete, mute
+            # add), so it should not be reachable off-box without a
+            # deliberate opt-in.
+            dashboard_host=os.getenv("DASHBOARD_HOST", "127.0.0.1").strip() or "127.0.0.1",
+            dashboard_port=_parse_int("DASHBOARD_PORT", 8787),
         )
 
     def require_token(self) -> None:

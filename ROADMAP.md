@@ -252,50 +252,87 @@ Phase 2 다른 작업을 하다가 지나가는 김에 정리하면 되는 것�
 
 ### 2.5 디버깅 창(Dashboard) 개선
 
-로컬에 이미 상당히 완성된 대시보드(`hixbot/dashboard.py`, aiohttp 기반,
-health/learn jobs/persona/mutes/channel policy/audit log/config/Wiki
-CRUD+RAG 검색 테스트)가 있지만, 아직 git에 커밋되지 않았고 봇 실행
-경로에도 연결되어 있지 않습니다 — `Settings`에 `dashboard_host`/
-`dashboard_port` 필드 자체가 없어서 `handle_config`가 그대로 실행되면
-에러가 납니다. 그래서 지금은 켜본 적 없는 미완성 기능입니다.
+로컬에만 있던 `hixbot/dashboard.py`(aiohttp 기반 대시보드)를 git에
+커밋하고 봇 실행 경로에 연결했습니다(2026-07-29). 다만 실제로 붙여서
+엔드포인트를 하나씩 호출해보니, 처음 이 항목을 적을 때 생각했던 것보다
+미완성 범위가 훨씬 큽니다 — 아래 "아직 깨져 있는 것"을 반드시 먼저
+읽어주세요.
 
-- [ ] `Settings`에 `dashboard_host`/`dashboard_port`를 추가하고
-      `run_bot()`에서 `DashboardServer`를 실제로 기동합니다.
-- [ ] 톤 프로필 카드를 추가합니다 — 현재는 페르소나 카드만 있고, Phase
-      2.3에서 추가된 톤 학습이 반영되어 있지 않습니다.
-- [ ] few-shot 예시(`bot_message_log`) 목록/승인/취소를 대시보드에서도
-      가능하게 합니다 — 지금은 `/hix examples`로만 가능합니다.
-- [ ] **`decisions.log` 집계 패널을 추가합니다** — 게이트 탈락 사유별
-      비율, RESPOND/STAY_QUIET 비율, 판단 지연시간 p50/p95를 대시보드에서
-      바로 보여줍니다. 이 패널이 있으면 Phase 2.1/2.2의 실측 작업 대부분을
-      로그를 직접 grep하지 않고 진행할 수 있습니다.
+**이번에 한 것:**
+- [x] `Settings`에 `dashboard_enabled`/`dashboard_host`/`dashboard_port`를
+      추가하고 `run_bot()`(`setup_hook`/`close`)에서 `DashboardServer`를
+      기동/종료하도록 연결했습니다. `DASHBOARD_HOST` 기본값은 `127.0.0.1`
+      — 대시보드는 인증이 없고 페르소나/톤 초기화, Wiki 삭제, mute 추가
+      같은 파괴적 엔드포인트를 그대로 노출하므로 로컬 밖에 열어둘 계획이
+      없다면 바꾸지 마세요.
+- [x] 톤 프로필 카드 추가(`/api/tone` GET/PUT, `/api/tone/reset`) — 페르소나
+      카드와 동일하게 편집/초기화 가능. 실제로 서버를 띄워 확인함.
+- [x] few-shot 예시(`bot_message_log`) 카드 추가(`/api/examples`
+      목록/승인/취소) — 실제로 서버를 띄워 확인함.
+- [x] **`decisions.log` 집계 패널 추가** — 게이트 탈락 사유별 비율,
+      RESPOND/STAY_QUIET 비율, 판단 지연시간 p50/p95, 답장 전송 비율을
+      보여줍니다(`aggregate_decision_log_lines()`, 단위 테스트 포함).
+      실제로 서버를 띄워 확인함. Phase 2.1/2.2 실측 작업을 로그 직접
+      grep 없이 이 패널에서 진행할 수 있습니다.
+
+**아직 깨져 있는 것 (그래서 `DASHBOARD_ENABLED` 기본값은 `false`):**
+
+`dashboard.py`를 실제로 기동해서 모든 엔드포인트를 호출해보니, 아래
+8개 메서드를 `SQLiteStore`에서 호출하는데 실제로는 존재하지 않습니다
+— 즉 이 패널들은 원래도 한 번도 동작한 적이 없었습니다.
+
+- [ ] `list_learn_jobs` (Learn Jobs 카드) — 없음
+- [ ] `list_channel_policies` (Channel Policies 카드) — 없음
+- [ ] `list_mutes`, `delete_mute` (Active Mutes 카드) — 없음
+- [ ] `list_audit_log` (Audit Log 카드) — 없음
+- [ ] `list_wiki_chunks`, `add_wiki_chunks`, `delete_wiki_chunk_by_id`
+      (학습된 내용/Wiki 카드) — 없음. 게다가 이 셋은 단순히 "메서드가
+      빠졌다"가 아니라 **아키텍처 자체가 틀렸습니다**: 실제 Wiki는
+      SQLite가 아니라 Markdown 파일(`WikiManager`) + Qdrant에 저장됩니다
+      (`/hix wiki` 커맨드들이 쓰는 경로). 이 카드는 SQLite에 Wiki 청크
+      테이블이 있다고 가정하고 짜여 있어서, 메서드를 추가하는 게 아니라
+      `WikiManager.chunks()`/`.delete()`/`WikiIndexer` 기반으로 다시
+      써야 합니다.
+- 프론트엔드 `fetchAll()`이 `Promise.all`로 모든 API를 한 번에 부르기
+  때문에, 위 중 하나라도 실패하면 health/persona/tone/decisions.log
+  카드까지 포함해 **대시보드 전체**가 에러 상태로 빈 채 뜹니다. 위
+  항목들을 고치기 전까지는 `DASHBOARD_ENABLED=true`로 켜지 마세요.
+- [ ] 위 8개 메서드/Wiki 카드 재작성을 마치면 `Promise.all`을
+      `Promise.allSettled`로 바꿔서, 한 카드가 실패해도 나머지는 계속
+      보이도록 만드는 것도 함께 고려합니다.
 - [ ] 지금은 인증 없이 로컬 전용을 가정한 상태입니다 — 외부에 열어둘
       계획이 생기면 최소한의 접근 제어부터 필요합니다.
 
-### 2.6 코드 정리 (ponytail 감사 결과)
+### 2.6 코드 정리 (ponytail 감사 결과) ✅ 완료 (2026-07-29)
 
 `ponytail-audit`로 전체 코드베이스를 점검했습니다. Phase 2.4와 같은
 성격 — 급하지 않고, 지나가는 김에 처리하면 되는 것들입니다.
 
-- [ ] **페르소나/톤 시스템 중복 제거** — `storage.py`의
-      `get/save/reset_persona_profile`과 `get/save/reset_tone_profile`,
-      `persona.py`의 `PersonaProfileUpdater`와 `tone.py`의
-      `ToneProfileUpdater`, `bot.py`의 `/hix persona *`와 `/hix tone *`
-      커맨드(edit/reset/history/rollback)가 구조적으로 거의 동일합니다.
-      이미 `profile_history` 테이블도 `kind` 컬럼으로 persona/tone을
-      공유하고 있으니, `kind`를 받는 공통 프로필 저장소/커맨드로 합치면
-      150줄 이상 줄어들 것으로 보입니다. (단, 톤 쪽에만 있는 형식 검증
-      `validate_tone_format`/`mentions_specific_person`은 kind별 훅으로
-      남겨야 합니다.)
-- [ ] **`wiki.py`의 `append_summary`/`append_history_summary` 중복
-      제거** — 메타데이터 블록만 다르고 파일에 append하는 로직은
-      동일합니다.
-- [ ] **`prompts.py`의 `build_summary_messages`/
-      `build_history_learn_messages` 중복 제거** — transcript 조립과
-      프롬프트 뼈대가 거의 같습니다.
-- [ ] **`hixbot/output_markers.py` 삭제** — 어디서도 import되지 않는
-      죽은 코드입니다. `matches_sentinel()`(prompts.py)로 이미 대체된
-      이전 시도로 보입니다.
+- [x] **페르소나/톤 커맨드 중복 제거** — `bot.py`의 `/hix persona
+      edit/reset/history/rollback`과 `/hix tone edit/reset/history/rollback`
+      8개 커맨드가 구조적으로 거의 동일했던 것을 `_profile_edit`/
+      `_profile_reset`/`_profile_history`/`_profile_rollback` 공유
+      헬퍼로 합쳤습니다(각 커맨드는 store 호출과 문구만 넘김). `status`
+      커맨드는 내용이 실제로 달라(message_count vs 톤 학습 스위치 표시)
+      그대로 남겼습니다. `storage.py`의 `reset_persona_profile`/
+      `reset_tone_profile`도 `_reset_profile_row(table)` 공유 헬퍼로
+      정리했습니다. **`get`/`save`는 합치지 않았습니다** —
+      `message_count` 증분 로직이 persona에만 있어서 억지로 맞추면
+      모델/대시보드/테스트까지 건드리는 스키마 성격의 변경이 되고,
+      톤 쪽 전용 검증(`validate_tone_format`/`mentions_specific_person`)
+      과 얽혀 리스크 대비 이득이 낮다고 판단했습니다. 필요해지면 그때
+      다시 봅니다. 회귀 테스트: `tests/test_bot_profile_commands.py`.
+- [x] **`wiki.py`의 `append_summary`/`append_history_summary` 중복
+      제거** — 공유 `_append_entry()`로 정리, 기존 텍스트 포맷은
+      1바이트도 안 바뀌었습니다(`tests/test_wiki.py`로 확인).
+- [x] **`prompts.py`의 `build_summary_messages`/
+      `build_history_learn_messages` 중복 제거** — 공유
+      `_build_summary_style_messages()`로 정리(`tests/test_prompts.py`로
+      확인).
+- [x] **`hixbot/output_markers.py` 삭제 여부** — 원래 git에 커밋된
+      적이 없는 로컬 전용 파일이라 이 PR에는 애초에 포함되지 않습니다
+      (지울 커밋 자체가 없음). 메인 체크아웃에만 남아있으니 직접
+      삭제해도 됩니다.
 - [ ] (검토만) **Qdrant 클라이언트를 공식 `qdrant-client` 라이브러리로
       교체할지 검토** — `retriever.py`가 raw aiohttp로 Qdrant REST
       API(컬렉션 생성/upsert/search/delete)를 직접 구현하고 있습니다.

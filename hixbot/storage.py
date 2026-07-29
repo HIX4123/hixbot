@@ -823,10 +823,7 @@ class SQLiteStore:
         return profile
 
     def reset_persona_profile(self) -> bool:
-        with self._lock:
-            cursor = self._connection.execute("DELETE FROM persona_profile WHERE id = 1")
-            self._connection.commit()
-            return cursor.rowcount > 0
+        return self._reset_profile_row("persona_profile")
 
     def get_tone_profile(self) -> ToneProfile | None:
         with self._lock:
@@ -868,8 +865,13 @@ class SQLiteStore:
         return profile
 
     def reset_tone_profile(self) -> bool:
+        return self._reset_profile_row("tone_profile")
+
+    def _reset_profile_row(self, table: str) -> bool:
+        # `table` is always one of the two hardcoded literals above, never
+        # user input, so the f-string is not an injection surface.
         with self._lock:
-            cursor = self._connection.execute("DELETE FROM tone_profile WHERE id = 1")
+            cursor = self._connection.execute(f"DELETE FROM {table} WHERE id = 1")
             self._connection.commit()
             return cursor.rowcount > 0
 

@@ -171,6 +171,17 @@ Wiki 작성 구조는 [docs/wiki-structure.md](docs/wiki-structure.md)에 정리
 - `LEARN_BATCH_MESSAGES`: 과거 대화 학습 batch 크기이며 기본값은 `50`.
 - `LEARN_SLEEP_SECONDS`: 과거 대화 학습 batch 사이 대기 시간이며 기본값은 `60`.
 - `LEARN_HISTORY_TTL_SECONDS`: 과거 대화 학습 원문 TTL이며 기본값은 `21600`.
+- `DASHBOARD_ENABLED`: 디버깅용 웹 대시보드 기동 여부이며 기본값은
+  `false`. **아직 미완성**입니다 — channel policies/mutes/audit
+  log/learn jobs/Wiki 패널이 호출하는 `SQLiteStore` 메서드 중 다수가
+  아직 구현되어 있지 않고, Wiki 패널은 애초에 실제 아키텍처(Markdown
+  파일 + Qdrant)와 다른, SQLite에 Wiki가 있다고 가정한 코드로 짜여
+  있습니다(ROADMAP.md Phase 2.5 참고). 켜면 해당 패널에서 에러가 납니다.
+- `DASHBOARD_HOST`: 대시보드가 바인딩할 주소이며 기본값은 `127.0.0.1`
+  (loopback). 대시보드는 인증이 없고 페르소나/톤 초기화, Wiki 삭제,
+  mute 추가 같은 파괴적인 엔드포인트를 그대로 노출하므로, 로컬 밖에
+  열어둘 계획이 없다면 이 값을 바꾸지 마세요.
+- `DASHBOARD_PORT`: 대시보드 포트이며 기본값은 `8787`.
 
 ## 개인정보 기본값
 

@@ -50,23 +50,14 @@ class WikiManager:
         *,
         channel_ids: set[int],
     ) -> WikiChunk:
-        summary = _neutralize_embedded_headings(summary.strip())
-        if not summary:
-            raise ValueError("summary must not be empty")
-        path = self.path_for_guild(guild_id)
         now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        title = f"{now} 대화 요약"
         channels = ", ".join(str(channel_id) for channel_id in sorted(channel_ids)) or "알 수 없음"
-        entry = (
-            f"## {title}\n\n"
-            f"- 업데이트 시각: {now}\n"
-            f"- 채널: {channels}\n\n"
-            f"{summary}\n\n"
+        return self._append_entry(
+            guild_id,
+            title=f"{now} 대화 요약",
+            meta_lines=[f"업데이트 시각: {now}", f"채널: {channels}"],
+            summary=summary,
         )
-        with path.open("a", encoding="utf-8") as file:
-            file.write(entry)
-        chunk = self._chunk_from_parts(guild_id, title, entry.strip(), str(path))
-        return chunk
 
     def append_history_summary(
         self,
@@ -78,23 +69,36 @@ class WikiManager:
         period_start: int | None,
         period_end: int | None,
     ) -> WikiChunk:
+        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+        channels = ", ".join(str(channel_id) for channel_id in sorted(channel_ids)) or "알 수 없음"
+        period = f"{self._format_timestamp(period_start)} ~ {self._format_timestamp(period_end)}"
+        return self._append_entry(
+            guild_id,
+            title=f"{now} 과거 대화 학습 요약",
+            meta_lines=[
+                "출처: 과거 대화 학습",
+                f"업데이트 시각: {now}",
+                f"채널: {channels}",
+                f"메시지 수: {message_count}",
+                f"기간: {period}",
+            ],
+            summary=summary,
+        )
+
+    def _append_entry(
+        self,
+        guild_id: int,
+        *,
+        title: str,
+        meta_lines: list[str],
+        summary: str,
+    ) -> WikiChunk:
         summary = _neutralize_embedded_headings(summary.strip())
         if not summary:
             raise ValueError("summary must not be empty")
         path = self.path_for_guild(guild_id)
-        now = datetime.now(timezone.utc).replace(microsecond=0).isoformat()
-        title = f"{now} 과거 대화 학습 요약"
-        channels = ", ".join(str(channel_id) for channel_id in sorted(channel_ids)) or "알 수 없음"
-        period = f"{self._format_timestamp(period_start)} ~ {self._format_timestamp(period_end)}"
-        entry = (
-            f"## {title}\n\n"
-            f"- 출처: 과거 대화 학습\n"
-            f"- 업데이트 시각: {now}\n"
-            f"- 채널: {channels}\n"
-            f"- 메시지 수: {message_count}\n"
-            f"- 기간: {period}\n\n"
-            f"{summary}\n\n"
-        )
+        meta = "".join(f"- {line}\n" for line in meta_lines)
+        entry = f"## {title}\n\n{meta}\n{summary}\n\n"
         with path.open("a", encoding="utf-8") as file:
             file.write(entry)
         return self._chunk_from_parts(guild_id, title, entry.strip(), str(path))
