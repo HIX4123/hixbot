@@ -164,7 +164,10 @@ Wiki 작성 구조는 [docs/wiki-structure.md](docs/wiki-structure.md)에 정리
   (7일). 이 기간 내에 `/hix examples approve`로 승인되지 않은 후보는
   자동 삭제됩니다. 승인된 예시는 이 TTL의 예외로, 소유자가 명시적으로
   큐레이션한 콘텐츠이므로 `/hix examples revoke`로 승인을 취소하기
-  전까지는 계속 보관됩니다 (아래 개인정보 기본값 참고).
+  전까지는 계속 보관됩니다 (아래 개인정보 기본값 참고). **이 7일은
+  `MESSAGE_TTL_SECONDS`(기본 6시간)보다 훨씬 길다는 점에 유의하세요** —
+  소유자가 반응을 보고 검토할 시간을 주기 위한 의도적인 예외이며,
+  일반 메시지 버퍼와 같은 TTL을 적용받지 않습니다.
 - `LEARN_BATCH_MESSAGES`: 과거 대화 학습 batch 크기이며 기본값은 `50`.
 - `LEARN_SLEEP_SECONDS`: 과거 대화 학습 batch 사이 대기 시간이며 기본값은 `60`.
 - `LEARN_HISTORY_TTL_SECONDS`: 과거 대화 학습 원문 TTL이며 기본값은 `21600`.
