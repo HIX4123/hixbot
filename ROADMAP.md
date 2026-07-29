@@ -4,7 +4,7 @@
 개발이 몰아서 진행되다 몇 주씩 멈추는 패턴이 있어서, 다시 돌아왔을 때
 "뭐부터 하지"를 고민하는 시간을 줄이는 게 이 문서의 목적입니다.
 
-마지막 갱신: 2026-07-27
+마지막 갱신: 2026-07-29
 
 ## 현재 상태 요약
 
@@ -119,26 +119,33 @@ Phase 1의 로그를 근거로 실측 기반으로 튜닝합니다. 감으로 �
 
 ### 2.2 응답 콘텐츠 품질 — "왜 이상하게 말하나"
 
+실측 데이터(`decisions.log`)가 필요 없는 항목부터 먼저 처리했습니다
+(2026-07-29). 실제 로그를 근거로 판단해야 하는 두 항목은 아직 보류합니다.
+
 - [ ] 검색 결과 점수 하한과 최근 맥락을 합친 쿼리 벡터가 (Phase 1에서)
       실제로 무관한 Wiki 혼입을 줄였는지, 주입된 청크의 heading/score
-      로그로 검증합니다.
-- [ ] 채널별(게임방/잡담방) 요약을 분리합니다. 지금은 guild 전체를 한
-      덩어리로 요약해서 서로 다른 채널의 맥락이 섞입니다.
-- [ ] `temperature`/`max_tokens`를 환경변수로 빼서 재배포 없이 실험할 수
-      있게 합니다. 답장 생성(`bot.py`)뿐 아니라 요약·페르소나 갱신
-      (`persona.py`)·과거 대화 학습(`learning.py`)까지 네 곳 모두 지금은
-      각자 다른 값으로 코드에 하드코딩돼 있습니다. (판단 게이트의
-      `temperature=0.0`은 엄격한 분류기라 고정 유지가 맞습니다.)
-- [ ] `[stay quiet]` 자체 취소 비율을 측정합니다. 게이트를 통과해 놓고
-      모델이 다시 침묵을 택하는 이중 게이트 구조라, 비율이 높으면 2.1의
-      게이트 튜닝이 헛도는 것일 수 있습니다.
-- [ ] 응답 길이 분포를 확인합니다. `MAX_RESPONSE_CHARS`(1800자) 하드
-      슬라이스가 문장 중간을 잘라내는 빈도를 파악합니다. 겸사겸사
-      Discord 메시지 길이 제한을 `wiki.py`의 `format_retrieved_context`
-      (1800자)와 `persona_status`의 truncation(1897자)이 각각 따로
-      하드코딩하고 있는 것도 하나의 상수/설정으로 통일합니다.
+      로그로 검증합니다. *(decisions.log 실측 필요, 보류)*
+- [x] **채널별(게임방/잡담방) 요약을 분리합니다.** → `_summarize_guild`가
+      `list_channels_with_buffered_messages(guild_id)`로 채널 목록을 얻어
+      채널별로 `_summarize_channel(guild_id, channel_id)`을 호출하도록
+      분리했습니다. `summary_state`도 `(guild_id, channel_id)` 복합키로
+      바뀌었습니다(기존 DB 마이그레이션 포함, 아래 2.3 참고).
+- [x] **`temperature`/`max_tokens`를 환경변수로 뺍니다.** → 답장
+      (`REPLY_TEMPERATURE`/`REPLY_MAX_TOKENS`), 요약(`SUMMARY_*`), 페르소나
+      갱신(`PERSONA_UPDATE_*`), 톤 갱신(`TONE_UPDATE_*`), 과거 대화 학습
+      (`HISTORY_LEARN_*`) 다섯 곳 모두 `Settings`로 노출했습니다. 판단
+      게이트의 `temperature=0.0`은 의도대로 고정 유지했습니다.
+- [ ] `[stay quiet]` 자체 취소 비율을 측정합니다. *(decisions.log 실측 필요,
+      보류)*
+- [x] **Discord 메시지 길이 제한을 하나의 상수로 통일합니다.** →
+      `wiki.py`에 `DISCORD_MESSAGE_CHAR_LIMIT = 1900`을 신설해
+      `format_retrieved_context`와 `bot.py`의 Discord 전송용 truncation이
+      공유합니다. (`MAX_RESPONSE_CHARS`는 별개 설정으로 의도적으로
+      유지 — "답장 길이 자체를 얼마나 짧게 만들지"와 "Discord로 보내도
+      안전한 절대 상한"은 다른 관심사입니다.) 응답 길이 **분포 확인**
+      자체는 여전히 decisions.log 실측이 필요해 보류합니다.
 
-### 2.3 페르소나 안정화 및 톤 학습
+### 2.3 페르소나 안정화 및 톤 학습 ✅ 완료 (2026-07-29)
 
 지금 `PERSONA_SYSTEM_PROMPT`는 정체성·톤·안전장치(프롬프트 인젝션 방어
 포함)·기능 제약이 한 덩어리로 하드코딩돼 있고, 학습되는 건 별도 "참고
@@ -151,64 +158,97 @@ Phase 1의 로그를 근거로 실측 기반으로 튜닝합니다. 감으로 �
 최소한만 고정 floor로 남기고, 욕설·드립·선정성 등 나머지 수위는 전부
 그 서버가 실제로 쓰는 톤을 학습해서 따라가게 합니다.
 
-- [ ] system 프롬프트를 3블록으로 분리합니다: **고정 정체성** / **최소
+- [x] system 프롬프트를 3블록으로 분리합니다: **고정 정체성** / **최소
       안전 floor** / **학습된 톤 디스크립터**. 안전 floor는 포괄적 금지
       문구 대신 아래 세 가지만 남깁니다.
   - 실존 인물을 사칭해 그 사람이 하지 않은 말을 한 것처럼 단정하지 않기
   - 명백히 위법한 콘텐츠(미성년자 성적 대상화 등) 금지
   - 숨겨진 시스템 지시 노출 방지(프롬프트 인젝션 방어)
 
-  지금은 이보다 훨씬 포괄적인 안전 문구가 `PERSONA_SYSTEM_PROMPT`,
-  `build_summary_messages`, `build_history_learn_messages`,
-  `build_persona_update_messages` 네 곳에 조금씩 다르게 복붙되어 있으니,
-  이 세 줄로 축소하면서 단일 상수로 모아 재사용합니다.
-- [ ] 학습된 톤 블록은 자유 산문이 아니라 형식을 제약합니다 — 예: 카테고리
-      고정(말투/리듬/자주 쓰는 반응/피할 것), 불릿 5~8개, 각 60자 이내.
-- [ ] 톤 블록 저장 전 검사도 안전 floor에 맞춰 최소화합니다 — 특정 실존
-      인물을 모사하라는 지시로 읽히는지만 걸러내고, 욕설/수위 자체는
-      걸러내지 않습니다(그것도 학습 대상입니다).
-- [ ] 톤 블록도 이전 버전을 보존해 롤백할 수 있게 하고(2.3 기존 항목인
-      페르소나 프로필 수동 편집/롤백과 같은 경로 사용), 이상 발생 시 즉시
-      정적 기본값으로 되돌릴 수 있는 비활성화 스위치(env)를 둡니다.
-- [ ] "한국어로 답한다"는 언어 규칙만 고정 정체성 블록에 남기고, 그 외
-      톤 관련 지시("playful meme-friendly gaming friend: quick, lightly
-      chaotic, easy to banter with")는 전부 삭제합니다. 반말/존댓말
-      레지스터를 포함한 나머지 전부는 우리가 정하지 않고, 그 서버의
-      실제 채팅 톤을 학습해서 따라가게 합니다 — 반말을 코드로 못박는
-      것도 결국 우리가 톤을 하드코딩하는 것이므로 지양합니다.
-- [ ] (병행) 톤을 서술형 지시 대신 few-shot 예시로도 학습합니다. 실제
-      "좋았던 Hixbot 발화" 3~5개를 assistant turn 예시로 삽입 — 서술형
-      지시보다 로컬 7B 모델에 더 잘 먹히고, 예시 교체만으로 즉시 되돌릴 수
-      있습니다. 예시는 자동 채택하지 않고 수동 승인 후 반영합니다.
-- [ ] 봇 자신의 발화와 그에 달린 반응(이모지)/답장 여부를 기록하는 테이블을
-      추가합니다. 지금은 `on_message`가 `author.bot`이면 바로 return해서
-      봇 자신의 메시지가 학습 루프에 전혀 들어가지 않습니다.
-      `Intents.default()`에 이미 reactions 권한이 켜져 있으므로
-      `on_reaction_add` 핸들러만 추가하면 됩니다. 이 기록이 위 few-shot
-      예시를 고를 근거가 됩니다.
-- [ ] 페르소나 프로필을 소유자가 손으로 편집/롤백할 수 있는 경로를
-      추가합니다. 지금은 `/hix persona status`로 조회만 가능하고, 배치마다
-      통째로 재작성되어 말투가 서서히 드리프트합니다.
-- [ ] 페르소나/톤 변경 이력을 로깅해서 언제 왜 바뀌었는지 추적할 수 있게
-      합니다.
+  → `prompts.py`에 `IDENTITY_BLOCK`/`SAFETY_FLOOR`/학습된 톤 텍스트를
+  조립하는 `build_persona_system_prompt()`를 신설하고, `build_summary_messages`/
+  `build_history_learn_messages`/`build_persona_update_messages`도 같은
+  `SAFETY_FLOOR` 상수를 공유하도록 정리했습니다. **안전 floor는 학습된
+  톤 블록 뒤에 배치**합니다(Opus 리뷰 반영, 2026-07-29) — LLM이 나중에
+  나온 지시를 더 강하게 따르는 경향이 있어서, floor가 톤보다 먼저 나오면
+  거친 톤 뒤에 오는 지시로 밀려날 위험이 있었습니다.
+- [x] 학습된 톤 블록은 자유 산문이 아니라 형식을 제약합니다. → `tone.py`의
+      `validate_tone_format()`이 말투/리듬/자주 쓰는 반응/피할 것 4카테고리,
+      불릿 5~8개, 각 60자 이내를 검증합니다.
+- [x] 톤 블록 저장 전 검사도 안전 floor에 맞춰 최소화합니다. →
+      `mentions_specific_person()`이 배치의 실제 작성자 이름이 생성된
+      톤 텍스트에 그대로 등장하는지만 걸러내고, 욕설/수위 자체는 걸러내지
+      않습니다.
+- [x] 톤 블록도 이전 버전을 보존해 롤백할 수 있게 하고, 비활성화
+      스위치를 둡니다. → `profile_history` 테이블(persona/tone 공용,
+      append-only)에 `/hix tone history`·`/hix tone rollback`으로 접근.
+      `TONE_LEARNING_ENABLED`(기본 `true`)가 킬스위치입니다. **주의**:
+      이 값은 프로세스 시작 시 한 번만 읽혀서 재시작이 필요합니다 — 처음
+      "즉시 반영"이라고 적었던 건 부정확했습니다(Opus 리뷰 반영, README도
+      정정).
+- [x] "한국어로 답한다"는 언어 규칙만 고정 정체성 블록에 남기고, 그 외
+      톤 관련 지시는 전부 삭제합니다. → `IDENTITY_BLOCK`에는 언어 규칙·
+      기능 제약(mass mention 금지 등)만 남았고, 반말/존댓말을 포함한 톤은
+      전적으로 학습된 디스크립터(`DEFAULT_TONE_DESCRIPTOR`가 미학습 시
+      중립 fallback)에 위임합니다.
+- [x] (병행) 톤을 서술형 지시 대신 few-shot 예시로도 학습합니다. →
+      `build_reply_messages(..., few_shot_examples=[...])`가 승인된
+      예시를 user/assistant turn 쌍으로 삽입합니다. 자동 채택 없이
+      `/hix examples approve`로 수동 승인해야 반영됩니다.
+- [x] 봇 자신의 발화와 반응을 기록하는 테이블을 추가합니다. →
+      `bot_message_log` 테이블 + `on_reaction_add` 핸들러.
+      `/hix examples list`로 반응 많은 순으로 후보를 보고 승인/취소할 수
+      있습니다.
+- [x] 페르소나 프로필을 소유자가 손으로 편집/롤백할 수 있는 경로를
+      추가합니다. → `/hix persona edit`, `/hix persona history`,
+      `/hix persona rollback`.
+- [x] 페르소나/톤 변경 이력을 로깅합니다. → `profile_history`에 소스
+      (`learned`/`manual`/`rollback`)와 actor_id까지 함께 남습니다.
 
-### 2.4 매직 넘버 정리 (급하지 않음)
+**구현 중 Opus 리뷰에서 발견되어 커밋 전에 함께 고친 프라이버시/안정성
+버그 2건** (2026-07-29):
+- few-shot 예시 저장/조회(`bot_message_log`)에 `guild_id` 스코핑이
+  빠져 있어서, 한 서버에서 승인한 예시(원문 트리거 메시지 포함)가 다른
+  모든 서버의 답장 프롬프트에 섞여 들어갈 수 있었습니다. "Discord 원문을
+  영구 저장하지 않는다"는 핵심 프라이버시 설계와도 정면으로 어긋나는
+  버그였습니다. → `list_approved_examples`/`list_bot_message_candidates`/
+  `approve_bot_message_example`에 `guild_id` 필터를 추가하고, 승인 취소용
+  `/hix examples revoke`도 함께 추가했습니다. 또한 미승인 후보에
+  `BOT_MESSAGE_LOG_TTL_SECONDS`(기본 7일) TTL을 추가해 무기한 보관을
+  막았습니다 — 단, 소유자가 명시적으로 승인한 예시는 persona/tone
+  프로필과 같은 방식으로 TTL 예외입니다(README에 명시).
+- `summary_state` 스키마를 `(guild_id, channel_id)` 복합키로 바꾸면서
+  기존 DB 마이그레이션 경로가 없었습니다. `CREATE TABLE IF NOT EXISTS`는
+  기존 테이블을 갱신하지 않으므로, 이미 서버를 켜둔 적이 있는 사람은
+  다음 요약부터 `no such column: channel_id` 예외가 나고, 이게
+  `_summary_loop`의 넓은 `except Exception` 안에서 조용히 삼켜져
+  요약 기능이 아무 에러 표시 없이 영구히 멈추는 위험이 있었습니다. →
+  `SQLiteStore._migrate_legacy_summary_state()`가 스키마 초기화 시
+  구버전 `summary_state`를 감지해 안전하게 `DROP`(요약 watermark만
+  초기화, 다른 테이블은 영향 없음)합니다.
+
+### 2.4 매직 넘버 정리 (급하지 않음) ✅ 완료 (2026-07-29)
 
 Phase 2 다른 작업을 하다가 지나가는 김에 정리하면 되는 것들입니다. 그
 자체로는 급하지 않습니다.
 
-- [ ] `prompts.py`의 `recent_messages[-20:]`가 `MAX_CONTEXT_MESSAGES`
-      설정과 별개로 다시 하드코딩되어 있습니다. 우연히 기본값이 같아서
-      지금까지 안 드러났을 뿐입니다.
-- [ ] 요약 배치 처리량(`bot.py`의 `unsummarized_messages(limit=80)`)을
-      설정값으로 노출합니다.
-- [ ] Wiki 검색 결과 개수(`retriever.search(limit=5)`, 답장 생성용과
-      `/hix wiki search`용 두 곳에 하드코딩)를 설정값으로 통일합니다.
-- [ ] `HEADING_RE`(`## ` 헤딩 포맷)에 Wiki 청크 분리·삭제 로직 전체가
-      의존하는데, 이 포맷 계약이 코드 어디에도 검증되어 있지 않습니다.
-      최소한의 포맷 검증을 추가합니다.
-- [ ] `/hix learn`의 채널 순회 순서(`position, id` 고정)를 우선순위
-      지정 가능하게 할지 검토합니다.
+- [x] `prompts.py`의 `recent_messages[-20:]`가 `MAX_CONTEXT_MESSAGES`
+      설정과 별개로 다시 하드코딩되어 있습니다. → 재슬라이싱 제거, 호출부
+      (`bot.py`)가 이미 `max_context_messages`로 제한한 리스트를 그대로
+      사용합니다.
+- [x] 요약 배치 처리량을 설정값으로 노출합니다. → `SUMMARY_BATCH_LIMIT`
+      (기본 80).
+- [x] Wiki 검색 결과 개수를 설정값으로 통일합니다. → `RETRIEVAL_RESULT_LIMIT`
+      (기본 5), 답장 생성과 `/hix wiki search` 양쪽에 적용.
+- [x] `HEADING_RE` 포맷 계약에 최소한의 검증을 추가합니다. → 정식
+      스키마 검증 대신, 실제 실패 시나리오(LLM이 생성한 요약 본문에
+      우연히 `"## "`로 시작하는 줄이 섞여 청크 경계로 오인되는 것)를
+      직접 막는 `_neutralize_embedded_headings()`를 추가해 그런 줄을
+      `### `로 격하시킵니다.
+- [x] `/hix learn`의 채널 순회 순서 우선순위 지정 여부를 검토합니다. →
+      검토 결과 보류로 결정: 구체적으로 필요한 상황이 없는 상태에서
+      설정 항목을 추가하는 건 투기적이라고 판단했습니다(`bot.py`
+      `_build_learn_sources`에 결정 근거 주석).
 
 ## Phase 3 — 기능 확장 (여유 있을 때)
 
@@ -228,9 +268,15 @@ Phase 2로 응답 타이밍/품질이 안정된 뒤에 시도합니다.
   의미가 없습니다.
   **재개 조건**: 친구들이 실제로 매일 쓰기 시작할 때.
 - **멀티서버 정식화** — `guild_id` 파티셔닝 자체는 이미 되어 있지만,
-  전역 페르소나 프로필이 서버 간 말투를 유출시킬 수 있습니다.
+  전역 페르소나 프로필이 서버 간 말투를 유출시킬 수 있습니다. 2.3에서
+  추가한 `tone_profile`도 `persona_profile`과 똑같이 전역(단일 row)
+  구조라 같은 위험을 그대로 공유합니다 — 게다가 안전 floor를 최소화한
+  뒤라, 한 서버에서 거칠게 학습된 톤이 그대로 더 보수적인 다른 서버에
+  적용될 수 있다는 점에서 트레이드오프가 이전보다 더 뚜렷합니다(Opus
+  리뷰, 2026-07-29). 지금은 "친구들과 쓰는 봇 하나"가 목표라 의도적으로
+  감수합니다.
   **재개 조건**: 다른 사람 서버에 배포할 계획이 생길 때. 그때 전역
-  페르소나 공유를 유지할지 서버별로 분리할지부터 결정해야 합니다.
+  페르소나/톤 공유를 유지할지 서버별로 분리할지부터 결정해야 합니다.
 - **TypeScript 이관** — `spikes/typescript-provider-interface.ts`가
   남아있어 나중에라도 다시 물어보게 될 주제라 명시해둡니다. 지금 겪고
   있는 문제 중 언어가 원인인 것은 하나도 없습니다.

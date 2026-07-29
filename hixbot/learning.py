@@ -11,6 +11,7 @@ from .prompts import NO_SUMMARY_TOKEN, build_history_learn_messages, matches_sen
 from .providers import ChatProvider
 from .retriever import WikiIndexer
 from .storage import SQLiteStore
+from .tone import ToneProfileUpdater
 from .wiki import WikiManager
 
 
@@ -40,6 +41,8 @@ class LearnRunConfig:
     sleep_seconds: int
     history_ttl_seconds: int
     max_messages_per_channel: int | None = None
+    summary_temperature: float = 0.25
+    summary_max_tokens: int = 700
 
 
 class LearnRunner:
@@ -52,6 +55,7 @@ class LearnRunner:
         indexer: WikiIndexer,
         config: LearnRunConfig,
         persona_updater: PersonaProfileUpdater | None = None,
+        tone_updater: ToneProfileUpdater | None = None,
     ) -> None:
         self.store = store
         self.chat = chat
@@ -59,6 +63,7 @@ class LearnRunner:
         self.indexer = indexer
         self.config = config
         self.persona_updater = persona_updater
+        self.tone_updater = tone_updater
 
     async def run_guild(self, guild_id: int, channels: Sequence[LearnChannelSource]) -> None:
         try:
@@ -149,8 +154,8 @@ class LearnRunner:
             ]
             result = await self.chat.complete(
                 build_history_learn_messages(buffered),
-                temperature=0.25,
-                max_tokens=700,
+                temperature=self.config.summary_temperature,
+                max_tokens=self.config.summary_max_tokens,
             )
             summary = result.content.strip()
             wrote_summary = False
@@ -171,6 +176,12 @@ class LearnRunner:
                     await self.persona_updater.update_from_messages(buffered)
                 except Exception as exc:
                     LOGGER.warning("Persona profile update failed during history learning: %s", exc)
+
+            if self.tone_updater is not None:
+                try:
+                    await self.tone_updater.update_from_messages(buffered)
+                except Exception as exc:
+                    LOGGER.warning("Tone profile update failed during history learning: %s", exc)
 
             self.store.mark_learn_channel_progress(guild_id, channel.id, last_raw_id)
             self.store.increment_learn_counters(

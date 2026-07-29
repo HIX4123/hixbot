@@ -25,6 +25,13 @@ def _parse_float(name: str, default: float) -> float:
         raise ValueError(f"{name} must be a number") from exc
 
 
+def _parse_bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if not value:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _parse_guild_ids(value: str | None) -> tuple[int, ...]:
     if not value:
         return ()
@@ -65,13 +72,27 @@ class Settings:
     response_judge_cooldown_seconds: int
     retrieval_score_threshold: float
     retrieval_query_context_messages: int
+    retrieval_result_limit: int
+    summary_batch_limit: int
     llm_timeout_seconds: int
     llm_health_timeout_seconds: int
     qdrant_timeout_seconds: int
     decision_log_path: Path
+    tone_learning_enabled: bool
+    reply_temperature: float
+    reply_max_tokens: int
+    summary_temperature: float
+    summary_max_tokens: int
+    persona_update_temperature: float
+    persona_update_max_tokens: int
+    tone_update_temperature: float
+    tone_update_max_tokens: int
+    history_learn_temperature: float
+    history_learn_max_tokens: int
     learn_batch_messages: int
     learn_sleep_seconds: int
     learn_history_ttl_seconds: int
+    bot_message_log_ttl_seconds: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -111,13 +132,27 @@ class Settings:
             response_judge_cooldown_seconds=_parse_int("RESPONSE_JUDGE_COOLDOWN_SECONDS", 30),
             retrieval_score_threshold=_parse_float("RETRIEVAL_SCORE_THRESHOLD", 0.0),
             retrieval_query_context_messages=_parse_int("RETRIEVAL_QUERY_CONTEXT_MESSAGES", 3),
+            retrieval_result_limit=_parse_int("RETRIEVAL_RESULT_LIMIT", 5),
+            summary_batch_limit=_parse_int("SUMMARY_BATCH_LIMIT", 80),
             llm_timeout_seconds=_parse_int("LLM_TIMEOUT_SECONDS", 60),
             llm_health_timeout_seconds=_parse_int("LLM_HEALTH_TIMEOUT_SECONDS", 10),
             qdrant_timeout_seconds=_parse_int("QDRANT_TIMEOUT_SECONDS", 10),
             decision_log_path=decision_log_path,
+            tone_learning_enabled=_parse_bool("TONE_LEARNING_ENABLED", True),
+            reply_temperature=_parse_float("REPLY_TEMPERATURE", 0.8),
+            reply_max_tokens=_parse_int("REPLY_MAX_TOKENS", 512),
+            summary_temperature=_parse_float("SUMMARY_TEMPERATURE", 0.3),
+            summary_max_tokens=_parse_int("SUMMARY_MAX_TOKENS", 700),
+            persona_update_temperature=_parse_float("PERSONA_UPDATE_TEMPERATURE", 0.35),
+            persona_update_max_tokens=_parse_int("PERSONA_UPDATE_MAX_TOKENS", 700),
+            tone_update_temperature=_parse_float("TONE_UPDATE_TEMPERATURE", 0.4),
+            tone_update_max_tokens=_parse_int("TONE_UPDATE_MAX_TOKENS", 400),
+            history_learn_temperature=_parse_float("HISTORY_LEARN_TEMPERATURE", 0.25),
+            history_learn_max_tokens=_parse_int("HISTORY_LEARN_MAX_TOKENS", 700),
             learn_batch_messages=_parse_int("LEARN_BATCH_MESSAGES", 50),
             learn_sleep_seconds=_parse_int("LEARN_SLEEP_SECONDS", 60),
             learn_history_ttl_seconds=_parse_int("LEARN_HISTORY_TTL_SECONDS", 21600),
+            bot_message_log_ttl_seconds=_parse_int("BOT_MESSAGE_LOG_TTL_SECONDS", 604800),
         )
 
     def require_token(self) -> None:

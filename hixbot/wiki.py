@@ -10,6 +10,25 @@ from .models import RetrievedChunk, WikiChunk
 
 HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
 
+# Discord hard-caps a single message at 2000 characters. This leaves a
+# small margin under that so a "..." truncation marker never pushes a
+# message over the real limit. Shared by anything that assembles text
+# meant to end up as (or inside) a single Discord message.
+DISCORD_MESSAGE_CHAR_LIMIT = 1900
+
+
+def _neutralize_embedded_headings(text: str) -> str:
+    """Chunk boundaries are lines matching HEADING_RE ("## ..."), computed
+    by re-parsing the file later (see WikiManager.chunks/delete). If
+    LLM-generated summary text happens to contain such a line, it would be
+    silently mistaken for a new chunk boundary — demote it to a
+    sub-heading (### ...) instead, which keeps the content intact and
+    still renders as a heading, it just can't be confused with a
+    top-level entry."""
+    lines = text.splitlines()
+    neutralized = [f"#{line}" if HEADING_RE.match(line) else line for line in lines]
+    return "\n".join(neutralized)
+
 
 class WikiManager:
     def __init__(self, data_dir: Path) -> None:
@@ -31,7 +50,7 @@ class WikiManager:
         *,
         channel_ids: set[int],
     ) -> WikiChunk:
-        summary = summary.strip()
+        summary = _neutralize_embedded_headings(summary.strip())
         if not summary:
             raise ValueError("summary must not be empty")
         path = self.path_for_guild(guild_id)
@@ -59,7 +78,7 @@ class WikiManager:
         period_start: int | None,
         period_end: int | None,
     ) -> WikiChunk:
-        summary = summary.strip()
+        summary = _neutralize_embedded_headings(summary.strip())
         if not summary:
             raise ValueError("summary must not be empty")
         path = self.path_for_guild(guild_id)
@@ -166,7 +185,9 @@ class WikiManager:
         return datetime.fromtimestamp(timestamp, timezone.utc).replace(microsecond=0).isoformat()
 
 
-def format_retrieved_context(chunks: list[RetrievedChunk], *, max_chars: int = 1800) -> str:
+def format_retrieved_context(
+    chunks: list[RetrievedChunk], *, max_chars: int = DISCORD_MESSAGE_CHAR_LIMIT
+) -> str:
     if not chunks:
         return "관련 Wiki 항목을 찾지 못했습니다."
     parts: list[str] = []

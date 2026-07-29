@@ -15,6 +15,8 @@ class FakeChat:
         self.store = store
         self.stop_guild_id = stop_guild_id
         self.calls = 0
+        self.last_temperature: float | None = None
+        self.last_max_tokens: int | None = None
 
     async def complete(
         self,
@@ -24,6 +26,8 @@ class FakeChat:
         max_tokens: int = 512,
     ) -> ChatResult:
         self.calls += 1
+        self.last_temperature = temperature
+        self.last_max_tokens = max_tokens
         if self.store is not None and self.stop_guild_id is not None and self.calls == 1:
             self.store.request_learn_stop(self.stop_guild_id)
         return ChatResult(provider="fake", content="과거 대화에서 게임 모집 이야기가 반복됐다.")
@@ -110,13 +114,15 @@ class LearnRunnerTests(unittest.IsolatedAsyncioTestCase):
         chat: FakeChat,
         indexer: FakeIndexer,
         persona_updater: FakePersonaUpdater | None = None,
+        config: LearnRunConfig | None = None,
     ) -> LearnRunner:
         return LearnRunner(
             store=store,
             chat=chat,
             wiki=wiki,
             indexer=indexer,
-            config=LearnRunConfig(
+            config=config
+            or LearnRunConfig(
                 batch_messages=2,
                 sleep_seconds=0,
                 history_ttl_seconds=10,
@@ -293,6 +299,42 @@ class LearnRunnerTests(unittest.IsolatedAsyncioTestCase):
                 await runner.run_guild(1, [channel])
             self.assertEqual(store.get_learn_last_message_id(1, 10), 2)
             self.assertEqual(store.get_learn_job(1).status, "completed")
+            store.close()
+
+    async def test_uses_configured_summary_temperature_and_max_tokens(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.make_store(tmp)
+            wiki = WikiManager(Path(tmp))
+            channel = FakeChannel(10, [1, 2])
+            chat = FakeChat()
+            runner = self.make_runner(
+                store=store,
+                wiki=wiki,
+                chat=chat,
+                indexer=FakeIndexer(),
+                config=LearnRunConfig(
+                    batch_messages=2,
+                    sleep_seconds=0,
+                    history_ttl_seconds=10,
+                    summary_temperature=0.1,
+                    summary_max_tokens=222,
+                ),
+            )
+            await runner.run_guild(1, [channel])
+            self.assertEqual(chat.last_temperature, 0.1)
+            self.assertEqual(chat.last_max_tokens, 222)
+            store.close()
+
+    async def test_config_defaults_match_previous_hardcoded_values(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self.make_store(tmp)
+            wiki = WikiManager(Path(tmp))
+            channel = FakeChannel(10, [1, 2])
+            chat = FakeChat()
+            runner = self.make_runner(store=store, wiki=wiki, chat=chat, indexer=FakeIndexer())
+            await runner.run_guild(1, [channel])
+            self.assertEqual(chat.last_temperature, 0.25)
+            self.assertEqual(chat.last_max_tokens, 700)
             store.close()
 
 

@@ -92,6 +92,36 @@ class PersonaProfile:
 
 
 @dataclass(frozen=True)
+class ToneProfile:
+    tone_markdown: str
+    updated_at: int
+
+
+@dataclass(frozen=True)
+class ProfileHistoryEntry:
+    id: int
+    kind: str
+    content: str
+    source: str
+    actor_id: int | None
+    created_at: int
+
+
+@dataclass(frozen=True)
+class BotMessageRecord:
+    id: int
+    guild_id: int
+    channel_id: int
+    message_id: int
+    trigger_author_name: str
+    trigger_content: str
+    reply_content: str
+    reaction_count: int
+    approved_as_example: bool
+    created_at: int
+
+
+@dataclass(frozen=True)
 class WikiChunk:
     id: str
     guild_id: int

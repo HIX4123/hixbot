@@ -24,12 +24,15 @@ class FakeChannel:
     def __init__(self) -> None:
         self.id = 20
         self.sent: list[str] = []
+        self._next_message_id = 9000
 
     def typing(self):
         return FakeTyping()
 
     async def send(self, content, **kwargs):
         self.sent.append(content)
+        self._next_message_id += 1
+        return SimpleNamespace(id=self._next_message_id)
 
 
 class FakeResponseJudge:
