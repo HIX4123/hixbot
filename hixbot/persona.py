@@ -7,9 +7,18 @@ from .storage import SQLiteStore
 
 
 class PersonaProfileUpdater:
-    def __init__(self, *, store: SQLiteStore, chat: ChatProvider) -> None:
+    def __init__(
+        self,
+        *,
+        store: SQLiteStore,
+        chat: ChatProvider,
+        temperature: float = 0.35,
+        max_tokens: int = 700,
+    ) -> None:
         self.store = store
         self.chat = chat
+        self.temperature = temperature
+        self.max_tokens = max_tokens
 
     async def update_from_messages(self, messages: list[BufferedMessage]) -> bool:
         if not messages:
@@ -20,8 +29,8 @@ class PersonaProfileUpdater:
                 existing_profile=current.profile_markdown if current else None,
                 messages=messages,
             ),
-            temperature=0.35,
-            max_tokens=700,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
         )
         profile = result.content.strip()
         if matches_sentinel(profile, NO_PERSONA_UPDATE_TOKEN):

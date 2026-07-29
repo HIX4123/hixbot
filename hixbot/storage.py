@@ -5,7 +5,16 @@ import threading
 import time
 from pathlib import Path
 
-from .models import BufferedMessage, ChannelPolicy, LearnChannelProgress, LearnJob, PersonaProfile
+from .models import (
+    BotMessageRecord,
+    BufferedMessage,
+    ChannelPolicy,
+    LearnChannelProgress,
+    LearnJob,
+    PersonaProfile,
+    ProfileHistoryEntry,
+    ToneProfile,
+)
 
 
 def now_ts() -> int:
@@ -34,6 +43,7 @@ class SQLiteStore:
             self._connection.close()
 
     def _init_schema(self) -> None:
+        self._migrate_legacy_summary_state()
         with self._lock:
             self._connection.executescript(
                 """
@@ -76,9 +86,11 @@ class SQLiteStore:
                 ON message_buffer (expires_at);
 
                 CREATE TABLE IF NOT EXISTS summary_state (
-                    guild_id INTEGER PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
                     last_message_id INTEGER NOT NULL DEFAULT 0,
-                    updated_at INTEGER NOT NULL
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, channel_id)
                 );
 
                 CREATE TABLE IF NOT EXISTS audit_log (
@@ -136,9 +148,66 @@ class SQLiteStore:
                     message_count INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS tone_profile (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    tone_markdown TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS profile_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    actor_id INTEGER,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_profile_history_kind
+                ON profile_history (kind, id);
+
+                CREATE TABLE IF NOT EXISTS bot_message_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    message_id INTEGER NOT NULL UNIQUE,
+                    trigger_author_name TEXT NOT NULL,
+                    trigger_content TEXT NOT NULL,
+                    reply_content TEXT NOT NULL,
+                    reaction_count INTEGER NOT NULL DEFAULT 0,
+                    approved_as_example INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_bot_message_log_candidates
+                ON bot_message_log (guild_id, approved_as_example, reaction_count DESC);
                 """
             )
             self._connection.commit()
+
+    def _migrate_legacy_summary_state(self) -> None:
+        """Pre-2.2 summary_state was keyed by guild_id alone. CREATE TABLE
+        IF NOT EXISTS never upgrades an existing table, so an old DB would
+        otherwise keep the old shape, then hit 'no such column:
+        channel_id' inside the summary loop's broad exception handler and
+        silently stop summarizing forever. Dropping it here only resets
+        the summarization watermark (last_message_id) — every other
+        table (Wiki, persona/tone profiles, channel_config, mutes,
+        audit_log, learn progress) is untouched."""
+        with self._lock:
+            exists = self._connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'summary_state'"
+            ).fetchone()
+            if exists is None:
+                return
+            columns = {
+                row["name"]
+                for row in self._connection.execute("PRAGMA table_info(summary_state)").fetchall()
+            }
+            if "channel_id" not in columns:
+                self._connection.execute("DROP TABLE summary_state")
+                self._connection.commit()
 
     def resolve_channel_policy(self, guild_id: int, channel_id: int) -> ChannelPolicy:
         with self._lock:
@@ -301,11 +370,13 @@ class SQLiteStore:
             ).fetchall()
         return [self._row_to_message(row) for row in reversed(rows)]
 
-    def unsummarized_messages(self, guild_id: int, *, limit: int = 80) -> list[BufferedMessage]:
+    def unsummarized_messages(
+        self, guild_id: int, channel_id: int, *, limit: int = 80
+    ) -> list[BufferedMessage]:
         with self._lock:
             state = self._connection.execute(
-                "SELECT last_message_id FROM summary_state WHERE guild_id = ?",
-                (guild_id,),
+                "SELECT last_message_id FROM summary_state WHERE guild_id = ? AND channel_id = ?",
+                (guild_id, channel_id),
             ).fetchone()
             last_id = int(state["last_message_id"]) if state else 0
             rows = self._connection.execute(
@@ -313,28 +384,45 @@ class SQLiteStore:
                 SELECT id, guild_id, channel_id, author_id, author_name, content, created_at
                 FROM message_buffer
                 WHERE guild_id = ?
+                  AND channel_id = ?
                   AND id > ?
                   AND expires_at > ?
                 ORDER BY id ASC
                 LIMIT ?
                 """,
-                (guild_id, last_id, now_ts(), limit),
+                (guild_id, channel_id, last_id, now_ts(), limit),
             ).fetchall()
         return [self._row_to_message(row) for row in rows]
 
-    def mark_summarized(self, guild_id: int, last_message_id: int) -> None:
+    def mark_summarized(self, guild_id: int, channel_id: int, last_message_id: int) -> None:
         with self._lock:
             self._connection.execute(
                 """
-                INSERT INTO summary_state (guild_id, last_message_id, updated_at)
-                VALUES (?, ?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
+                INSERT INTO summary_state (guild_id, channel_id, last_message_id, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, channel_id) DO UPDATE SET
                     last_message_id = MAX(summary_state.last_message_id, excluded.last_message_id),
                     updated_at = excluded.updated_at
                 """,
-                (guild_id, last_message_id, now_ts()),
+                (guild_id, channel_id, last_message_id, now_ts()),
             )
             self._connection.commit()
+
+    def list_channels_with_buffered_messages(self, guild_id: int) -> list[int]:
+        """Channels the summary loop should consider for this guild —
+        anything with a live (non-expired) buffered message, so a quiet
+        channel that never accumulates messages doesn't need its own
+        polling entry anywhere else."""
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT DISTINCT channel_id
+                FROM message_buffer
+                WHERE guild_id = ? AND expires_at > ?
+                """,
+                (guild_id, now_ts()),
+            ).fetchall()
+        return [int(row["channel_id"]) for row in rows]
 
     def purge_expired_messages(self, at: int | None = None) -> int:
         current = now_ts() if at is None else at
@@ -706,6 +794,8 @@ class SQLiteStore:
         *,
         message_count_delta: int,
         updated_at: int | None = None,
+        source: str = "learned",
+        actor_id: int | None = None,
     ) -> PersonaProfile:
         profile_markdown = profile_markdown.strip()
         if not profile_markdown:
@@ -726,6 +816,7 @@ class SQLiteStore:
                 (profile_markdown, message_count_delta, timestamp),
             )
             self._connection.commit()
+        self._append_profile_history("persona", profile_markdown, source=source, actor_id=actor_id)
         profile = self.get_persona_profile()
         if profile is None:
             raise RuntimeError("persona profile was not saved")
@@ -736,6 +827,221 @@ class SQLiteStore:
             cursor = self._connection.execute("DELETE FROM persona_profile WHERE id = 1")
             self._connection.commit()
             return cursor.rowcount > 0
+
+    def get_tone_profile(self) -> ToneProfile | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT tone_markdown, updated_at FROM tone_profile WHERE id = 1"
+            ).fetchone()
+        if row is None:
+            return None
+        return ToneProfile(tone_markdown=str(row["tone_markdown"]), updated_at=int(row["updated_at"]))
+
+    def save_tone_profile(
+        self,
+        tone_markdown: str,
+        *,
+        source: str = "learned",
+        actor_id: int | None = None,
+        updated_at: int | None = None,
+    ) -> ToneProfile:
+        tone_markdown = tone_markdown.strip()
+        if not tone_markdown:
+            raise ValueError("tone_markdown must not be empty")
+        timestamp = now_ts() if updated_at is None else updated_at
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO tone_profile (id, tone_markdown, updated_at)
+                VALUES (1, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    tone_markdown = excluded.tone_markdown,
+                    updated_at = excluded.updated_at
+                """,
+                (tone_markdown, timestamp),
+            )
+            self._connection.commit()
+        self._append_profile_history("tone", tone_markdown, source=source, actor_id=actor_id)
+        profile = self.get_tone_profile()
+        if profile is None:
+            raise RuntimeError("tone profile was not saved")
+        return profile
+
+    def reset_tone_profile(self) -> bool:
+        with self._lock:
+            cursor = self._connection.execute("DELETE FROM tone_profile WHERE id = 1")
+            self._connection.commit()
+            return cursor.rowcount > 0
+
+    def _append_profile_history(
+        self,
+        kind: str,
+        content: str,
+        *,
+        source: str,
+        actor_id: int | None,
+    ) -> None:
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO profile_history (kind, content, source, actor_id, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (kind, content, source, actor_id, now_ts()),
+            )
+            self._connection.commit()
+
+    def list_profile_history(self, kind: str, *, limit: int = 10) -> list[ProfileHistoryEntry]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT id, kind, content, source, actor_id, created_at
+                FROM profile_history
+                WHERE kind = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (kind, limit),
+            ).fetchall()
+        return [self._row_to_profile_history(row) for row in rows]
+
+    def rollback_profile(self, kind: str, history_id: int, *, actor_id: int | None) -> str | None:
+        """Restore a past persona/tone version as the current one. The
+        restored content is appended as a new history entry (source
+        'rollback') rather than mutating history in place, so the
+        rollback itself is also visible and reversible."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT content FROM profile_history WHERE id = ? AND kind = ?",
+                (history_id, kind),
+            ).fetchone()
+        if row is None:
+            return None
+        content = str(row["content"])
+        if kind == "persona":
+            self.save_persona_profile(
+                content, message_count_delta=0, source="rollback", actor_id=actor_id
+            )
+        elif kind == "tone":
+            self.save_tone_profile(content, source="rollback", actor_id=actor_id)
+        else:
+            raise ValueError(f"unknown profile kind: {kind}")
+        return content
+
+    def record_bot_message(
+        self,
+        *,
+        guild_id: int,
+        channel_id: int,
+        message_id: int,
+        trigger_author_name: str,
+        trigger_content: str,
+        reply_content: str,
+    ) -> int:
+        timestamp = now_ts()
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                INSERT OR IGNORE INTO bot_message_log (
+                    guild_id, channel_id, message_id, trigger_author_name,
+                    trigger_content, reply_content, reaction_count,
+                    approved_as_example, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)
+                """,
+                (
+                    guild_id,
+                    channel_id,
+                    message_id,
+                    trigger_author_name,
+                    trigger_content,
+                    reply_content,
+                    timestamp,
+                ),
+            )
+            self._connection.commit()
+            return int(cursor.lastrowid)
+
+    def increment_bot_message_reaction(self, message_id: int) -> bool:
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                UPDATE bot_message_log
+                SET reaction_count = reaction_count + 1
+                WHERE message_id = ?
+                """,
+                (message_id,),
+            )
+            self._connection.commit()
+            return cursor.rowcount > 0
+
+    def list_bot_message_candidates(self, *, guild_id: int, limit: int = 10) -> list[BotMessageRecord]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT id, guild_id, channel_id, message_id, trigger_author_name,
+                       trigger_content, reply_content, reaction_count,
+                       approved_as_example, created_at
+                FROM bot_message_log
+                WHERE approved_as_example = 0 AND guild_id = ?
+                ORDER BY reaction_count DESC, id DESC
+                LIMIT ?
+                """,
+                (guild_id, limit),
+            ).fetchall()
+        return [self._row_to_bot_message(row) for row in rows]
+
+    def approve_bot_message_example(self, message_id: int, *, guild_id: int) -> bool:
+        with self._lock:
+            cursor = self._connection.execute(
+                "UPDATE bot_message_log SET approved_as_example = 1 WHERE message_id = ? AND guild_id = ?",
+                (message_id, guild_id),
+            )
+            self._connection.commit()
+            return cursor.rowcount > 0
+
+    def revoke_bot_message_example(self, message_id: int, *, guild_id: int) -> bool:
+        """Undo an approval — the message stops being used as a few-shot
+        example and, since it becomes an ordinary (unapproved) candidate
+        again, is once more subject to purge_expired_bot_messages."""
+        with self._lock:
+            cursor = self._connection.execute(
+                "UPDATE bot_message_log SET approved_as_example = 0 WHERE message_id = ? AND guild_id = ?",
+                (message_id, guild_id),
+            )
+            self._connection.commit()
+            return cursor.rowcount > 0
+
+    def list_approved_examples(self, *, guild_id: int, limit: int = 5) -> list[BotMessageRecord]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT id, guild_id, channel_id, message_id, trigger_author_name,
+                       trigger_content, reply_content, reaction_count,
+                       approved_as_example, created_at
+                FROM bot_message_log
+                WHERE approved_as_example = 1 AND guild_id = ?
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (guild_id, limit),
+            ).fetchall()
+        return [self._row_to_bot_message(row) for row in rows]
+
+    def purge_expired_bot_messages(self, *, ttl_seconds: int, at: int | None = None) -> int:
+        """Delete un-reviewed candidates older than the TTL. Approved
+        examples are exempt — like persona/tone profiles, they are
+        curated content the owner explicitly kept, not raw message
+        buffer (see README privacy section)."""
+        current = now_ts() if at is None else at
+        cutoff = current - ttl_seconds
+        with self._lock:
+            cursor = self._connection.execute(
+                "DELETE FROM bot_message_log WHERE approved_as_example = 0 AND created_at <= ?",
+                (cutoff,),
+            )
+            self._connection.commit()
+            return cursor.rowcount
 
     @staticmethod
     def _row_to_message(row: sqlite3.Row) -> BufferedMessage:
@@ -788,4 +1094,30 @@ class SQLiteStore:
             profile_markdown=str(row["profile_markdown"]),
             message_count=int(row["message_count"]),
             updated_at=int(row["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_profile_history(row: sqlite3.Row) -> ProfileHistoryEntry:
+        return ProfileHistoryEntry(
+            id=int(row["id"]),
+            kind=str(row["kind"]),
+            content=str(row["content"]),
+            source=str(row["source"]),
+            actor_id=int(row["actor_id"]) if row["actor_id"] is not None else None,
+            created_at=int(row["created_at"]),
+        )
+
+    @staticmethod
+    def _row_to_bot_message(row: sqlite3.Row) -> BotMessageRecord:
+        return BotMessageRecord(
+            id=int(row["id"]),
+            guild_id=int(row["guild_id"]),
+            channel_id=int(row["channel_id"]),
+            message_id=int(row["message_id"]),
+            trigger_author_name=str(row["trigger_author_name"]),
+            trigger_content=str(row["trigger_content"]),
+            reply_content=str(row["reply_content"]),
+            reaction_count=int(row["reaction_count"]),
+            approved_as_example=bool(row["approved_as_example"]),
+            created_at=int(row["created_at"]),
         )

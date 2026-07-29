@@ -8,7 +8,7 @@ from typing import Literal
 from .config import Settings
 from .decision_log import configure_decision_logger, log_event
 from .learning import LearnChannelSource, LearnChannelUnavailable, LearnRunConfig, LearnRunner
-from .models import BufferedMessage, LearnSourceMessage, RetrievedChunk
+from .models import BufferedMessage, LearnSourceMessage, ProfileHistoryEntry, RetrievedChunk
 from .persona import PersonaProfileUpdater
 from .policy import ResponsePolicyEngine
 from .prompts import (
@@ -22,7 +22,8 @@ from .providers import build_chat_provider, build_embedding_provider
 from .retriever import QdrantRetriever, WikiIndexer
 from .response_judge import ResponseJudge
 from .storage import SQLiteStore, now_ts
-from .wiki import WikiManager, format_retrieved_context
+from .tone import ToneProfileUpdater
+from .wiki import DISCORD_MESSAGE_CHAR_LIMIT, WikiManager, format_retrieved_context
 
 try:
     import discord
@@ -63,7 +64,18 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
             health_timeout_seconds=settings.llm_health_timeout_seconds,
         )
         self.indexer = WikiIndexer(self.wiki, self.retriever, self.embeddings)
-        self.persona_updater = PersonaProfileUpdater(store=self.store, chat=self.chat)
+        self.persona_updater = PersonaProfileUpdater(
+            store=self.store,
+            chat=self.chat,
+            temperature=settings.persona_update_temperature,
+            max_tokens=settings.persona_update_max_tokens,
+        )
+        self.tone_updater = ToneProfileUpdater(
+            store=self.store,
+            chat=self.chat,
+            temperature=settings.tone_update_temperature,
+            max_tokens=settings.tone_update_max_tokens,
+        )
         self.decision_logger = configure_decision_logger(settings.decision_log_path)
         self.response_judge = ResponseJudge(chat=self.chat, decision_logger=self.decision_logger)
         self.policy_engine = ResponsePolicyEngine()
@@ -168,21 +180,57 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
                     message, guild_id, channel_id, content, current_buffer_id
                 )
             if matches_sentinel(reply, STAY_QUIET_TOKEN):
+                log_event(
+                    self.decision_logger,
+                    "reply",
+                    guild_id=guild_id,
+                    channel_id=channel_id,
+                    sent=False,
+                    length=None,
+                )
                 return
             reply = reply[: self.settings.max_response_chars]
-            await message.channel.send(
+            sent_message = await message.channel.send(
                 reply,
                 reference=message,
                 mention_author=False,
                 allowed_mentions=discord.AllowedMentions.none(),
+            )
+            log_event(
+                self.decision_logger,
+                "reply",
+                guild_id=guild_id,
+                channel_id=channel_id,
+                sent=True,
+                length=len(reply),
             )
             self.policy_engine.record_response(
                 guild_id=guild_id,
                 channel_id=channel_id,
                 now=now_ts(),
             )
+            self.store.record_bot_message(
+                guild_id=guild_id,
+                channel_id=channel_id,
+                message_id=int(sent_message.id),
+                trigger_author_name=message.author.display_name,
+                trigger_content=content,
+                reply_content=reply,
+            )
         except Exception:
             LOGGER.exception("Failed to respond to Discord message")
+
+    async def on_reaction_add(
+        self,
+        reaction: "discord.Reaction",
+        user: "discord.Member | discord.User",
+    ) -> None:
+        if user.bot or self.user is None:
+            return
+        message = reaction.message
+        if message.author.id != self.user.id:
+            return
+        self.store.increment_bot_message_reaction(int(message.id))
 
     async def _build_reply(
         self,
@@ -201,7 +249,9 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         try:
             query_text = self._retrieval_query_text(recent, content, current_buffer_id)
             query_vector = await self.embeddings.embed(query_text)
-            retrieved = await self.retriever.search(guild_id, query_vector, limit=5)
+            retrieved = await self.retriever.search(
+                guild_id, query_vector, limit=self.settings.retrieval_result_limit
+            )
         except Exception as exc:
             LOGGER.warning("Wiki retrieval failed: %s", exc)
             retrieved = []
@@ -229,14 +279,25 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         )
         retrieved = filtered
         persona_profile = self.store.get_persona_profile()
+        tone_profile = self.store.get_tone_profile() if self.settings.tone_learning_enabled else None
+        few_shot_examples = [
+            (example.trigger_content, example.reply_content)
+            for example in self.store.list_approved_examples(guild_id=guild_id, limit=3)
+        ]
         messages = build_reply_messages(
             recent_messages=recent,
             wiki_context=format_retrieved_context(retrieved),
             persona_profile=persona_profile.profile_markdown if persona_profile else None,
+            tone_descriptor=tone_profile.tone_markdown if tone_profile else None,
+            few_shot_examples=few_shot_examples,
             current_author=message.author.display_name,
             current_message=content,
         )
-        result = await self.chat.complete(messages, temperature=0.8, max_tokens=512)
+        result = await self.chat.complete(
+            messages,
+            temperature=self.settings.reply_temperature,
+            max_tokens=self.settings.reply_max_tokens,
+        )
         return result.content
 
     def _filter_retrieved_chunks(self, retrieved: list[RetrievedChunk]) -> list[RetrievedChunk]:
@@ -306,25 +367,45 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
                     await self._summarize_guild(int(guild_id))
                 self.store.purge_expired_messages()
                 self.store.purge_expired_mutes()
+                self.store.purge_expired_bot_messages(
+                    ttl_seconds=self.settings.bot_message_log_ttl_seconds
+                )
             except asyncio.CancelledError:
                 raise
             except Exception:
                 LOGGER.exception("Summary loop failed")
 
+    async def _require_bot_owner(self, interaction: "discord.Interaction", action: str) -> bool:
+        if self.settings.is_bot_owner(int(interaction.user.id)):
+            return True
+        await interaction.response.send_message(
+            f"봇 소유자만 {action}. `BOT_OWNER_IDS`를 확인해 주세요.",
+            ephemeral=True,
+        )
+        return False
+
     async def _summarize_guild(self, guild_id: int) -> None:
-        messages = self.store.unsummarized_messages(guild_id, limit=80)
+        """Summarize each channel separately rather than pooling the whole
+        guild into one batch — mixing e.g. a game-recruiting channel and a
+        casual chat channel into a single summary blurs both."""
+        for channel_id in self.store.list_channels_with_buffered_messages(guild_id):
+            await self._summarize_channel(guild_id, channel_id)
+
+    async def _summarize_channel(self, guild_id: int, channel_id: int) -> None:
+        messages = self.store.unsummarized_messages(
+            guild_id, channel_id, limit=self.settings.summary_batch_limit
+        )
         if len(messages) < self.settings.min_summary_messages:
             return
         result = await self.chat.complete(
             build_summary_messages(messages),
-            temperature=0.3,
-            max_tokens=700,
+            temperature=self.settings.summary_temperature,
+            max_tokens=self.settings.summary_max_tokens,
         )
         summary = result.content.strip()
         max_id = max(message.id for message in messages)
         if not matches_sentinel(summary, NO_SUMMARY_TOKEN):
-            channel_ids = {message.channel_id for message in messages}
-            chunk = self.wiki.append_summary(guild_id, summary, channel_ids=channel_ids)
+            chunk = self.wiki.append_summary(guild_id, summary, channel_ids={channel_id})
             try:
                 await self.indexer.index_chunk(chunk)
             except Exception as exc:
@@ -333,7 +414,12 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
             await self.persona_updater.update_from_messages(messages)
         except Exception as exc:
             LOGGER.warning("Persona profile update failed during summary: %s", exc)
-        self.store.mark_summarized(guild_id, max_id)
+        if self.settings.tone_learning_enabled:
+            try:
+                await self.tone_updater.update_from_messages(messages)
+            except Exception as exc:
+                LOGGER.warning("Tone profile update failed during summary: %s", exc)
+        self.store.mark_summarized(guild_id, channel_id, max_id)
 
     async def _wiki_delete(self, guild_id: int, target: str) -> tuple[list[str], bool]:
         """Returns (deleted_chunk_ids, vector_delete_ok). The Markdown
@@ -369,6 +455,8 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         wiki = app_commands.Group(name="wiki", description="Server Wiki controls")
         learn = app_commands.Group(name="learn", description="과거 대화 학습")
         persona = app_commands.Group(name="persona", description="전역 Hixbot 성격 프로필")
+        tone = app_commands.Group(name="tone", description="전역 Hixbot 학습된 톤")
+        examples = app_commands.Group(name="examples", description="Few-shot 예시 후보 관리")
 
         @hix.command(name="status", description="Show Hixbot component status.")
         async def status(interaction: "discord.Interaction") -> None:
@@ -479,6 +567,8 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
                 max_messages_per_channel=(
                     int(max_messages_per_channel) if max_messages_per_channel is not None else None
                 ),
+                summary_temperature=self.settings.history_learn_temperature,
+                summary_max_tokens=self.settings.history_learn_max_tokens,
             )
             runner = LearnRunner(
                 store=self.store,
@@ -487,6 +577,7 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
                 indexer=self.indexer,
                 config=config,
                 persona_updater=self.persona_updater,
+                tone_updater=self.tone_updater if self.settings.tone_learning_enabled else None,
             )
             task = asyncio.create_task(runner.run_guild(guild_id, sources))
             task.add_done_callback(lambda done_task, gid=guild_id: self._on_learn_task_done(gid, done_task))
@@ -550,8 +641,10 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
             await interaction.response.defer(ephemeral=True)
             try:
                 vector = await self.embeddings.embed(query)
-                results = await self.retriever.search(int(interaction.guild.id), vector, limit=5)
-                text = format_retrieved_context(results, max_chars=1800)
+                results = await self.retriever.search(
+                    int(interaction.guild.id), vector, limit=self.settings.retrieval_result_limit
+                )
+                text = format_retrieved_context(results)
             except Exception as exc:
                 LOGGER.warning("Wiki search failed: %s", exc)
                 text = "Wiki 검색에 실패했어요. Qdrant/Ollama 상태를 `/hix status`로 확인해 주세요."
@@ -646,9 +739,7 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
                 f"갱신 시각: {self._format_timestamp(profile.updated_at)}\n\n"
                 f"{profile.profile_markdown}"
             )
-            if len(text) > 1900:
-                text = text[:1897] + "..."
-            await interaction.response.send_message(text, ephemeral=True)
+            await interaction.response.send_message(self._truncate_for_discord(text), ephemeral=True)
 
         @persona.command(name="reset", description="Reset the global Hixbot persona profile.")
         async def persona_reset(interaction: "discord.Interaction") -> None:
@@ -670,12 +761,210 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
                 ephemeral=True,
             )
 
+        @persona.command(name="edit", description="Manually overwrite the global Hixbot persona profile.")
+        async def persona_edit(interaction: "discord.Interaction", text: str) -> None:
+            if not await self._require_bot_owner(interaction, "전역 성격 프로필을 수정할 수 있어요"):
+                return
+            profile = self.store.save_persona_profile(
+                text,
+                message_count_delta=0,
+                source="manual",
+                actor_id=int(interaction.user.id),
+            )
+            self.store.append_audit(
+                guild_id=int(interaction.guild.id) if interaction.guild else None,
+                actor_id=int(interaction.user.id),
+                action="persona_edit",
+                detail=f"length={len(text)}",
+            )
+            await interaction.response.send_message(
+                self._truncate_for_discord(f"전역 성격 프로필을 수동으로 갱신했어요.\n\n{profile.profile_markdown}"),
+                ephemeral=True,
+            )
+
+        @persona.command(name="history", description="List recent global persona profile versions.")
+        async def persona_history(interaction: "discord.Interaction") -> None:
+            if not await self._require_bot_owner(interaction, "전역 성격 프로필 이력을 볼 수 있어요"):
+                return
+            await interaction.response.send_message(
+                self._format_profile_history(self.store.list_profile_history("persona", limit=10)),
+                ephemeral=True,
+            )
+
+        @persona.command(name="rollback", description="Roll back the global persona profile to a past version.")
+        async def persona_rollback(interaction: "discord.Interaction", history_id: int) -> None:
+            if not await self._require_bot_owner(interaction, "전역 성격 프로필을 롤백할 수 있어요"):
+                return
+            restored = self.store.rollback_profile("persona", history_id, actor_id=int(interaction.user.id))
+            if restored is None:
+                await interaction.response.send_message(f"이력 #{history_id}를 찾을 수 없어요.", ephemeral=True)
+                return
+            self.store.append_audit(
+                guild_id=int(interaction.guild.id) if interaction.guild else None,
+                actor_id=int(interaction.user.id),
+                action="persona_rollback",
+                detail=f"history_id={history_id}",
+            )
+            await interaction.response.send_message(
+                self._truncate_for_discord(f"이력 #{history_id}로 롤백했어요.\n\n{restored}"),
+                ephemeral=True,
+            )
+
+        @tone.command(name="status", description="Show the learned tone descriptor.")
+        async def tone_status(interaction: "discord.Interaction") -> None:
+            if not await self._require_bot_owner(interaction, "학습된 톤을 볼 수 있어요"):
+                return
+            profile = self.store.get_tone_profile()
+            if profile is None:
+                await interaction.response.send_message("아직 학습된 톤이 없어요.", ephemeral=True)
+                return
+            switch = "켜짐" if self.settings.tone_learning_enabled else "꺼짐 (킬스위치 작동 중, 기본 톤 사용)"
+            text = (
+                f"톤 학습: {switch}\n"
+                f"갱신 시각: {self._format_timestamp(profile.updated_at)}\n\n"
+                f"{profile.tone_markdown}"
+            )
+            await interaction.response.send_message(self._truncate_for_discord(text), ephemeral=True)
+
+        @tone.command(name="edit", description="Manually overwrite the learned tone descriptor.")
+        async def tone_edit(interaction: "discord.Interaction", text: str) -> None:
+            if not await self._require_bot_owner(interaction, "톤을 수정할 수 있어요"):
+                return
+            profile = self.store.save_tone_profile(text, source="manual", actor_id=int(interaction.user.id))
+            self.store.append_audit(
+                guild_id=int(interaction.guild.id) if interaction.guild else None,
+                actor_id=int(interaction.user.id),
+                action="tone_edit",
+                detail=f"length={len(text)}",
+            )
+            await interaction.response.send_message(
+                self._truncate_for_discord(f"톤을 수동으로 갱신했어요.\n\n{profile.tone_markdown}"),
+                ephemeral=True,
+            )
+
+        @tone.command(name="reset", description="Reset the learned tone descriptor.")
+        async def tone_reset(interaction: "discord.Interaction") -> None:
+            if not await self._require_bot_owner(interaction, "톤을 초기화할 수 있어요"):
+                return
+            deleted = self.store.reset_tone_profile()
+            self.store.append_audit(
+                guild_id=int(interaction.guild.id) if interaction.guild else None,
+                actor_id=int(interaction.user.id),
+                action="tone_reset",
+                detail=f"deleted={deleted}",
+            )
+            await interaction.response.send_message(
+                "학습된 톤을 초기화했어요." if deleted else "초기화할 톤이 없어요.",
+                ephemeral=True,
+            )
+
+        @tone.command(name="history", description="List recent tone descriptor versions.")
+        async def tone_history(interaction: "discord.Interaction") -> None:
+            if not await self._require_bot_owner(interaction, "톤 이력을 볼 수 있어요"):
+                return
+            await interaction.response.send_message(
+                self._format_profile_history(self.store.list_profile_history("tone", limit=10)),
+                ephemeral=True,
+            )
+
+        @tone.command(name="rollback", description="Roll back the tone descriptor to a past version.")
+        async def tone_rollback(interaction: "discord.Interaction", history_id: int) -> None:
+            if not await self._require_bot_owner(interaction, "톤을 롤백할 수 있어요"):
+                return
+            restored = self.store.rollback_profile("tone", history_id, actor_id=int(interaction.user.id))
+            if restored is None:
+                await interaction.response.send_message(f"이력 #{history_id}를 찾을 수 없어요.", ephemeral=True)
+                return
+            self.store.append_audit(
+                guild_id=int(interaction.guild.id) if interaction.guild else None,
+                actor_id=int(interaction.user.id),
+                action="tone_rollback",
+                detail=f"history_id={history_id}",
+            )
+            await interaction.response.send_message(
+                self._truncate_for_discord(f"이력 #{history_id}로 롤백했어요.\n\n{restored}"),
+                ephemeral=True,
+            )
+
+        @examples.command(name="list", description="List candidate bot messages for few-shot examples.")
+        async def examples_list(interaction: "discord.Interaction") -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("서버에서만 사용할 수 있어요.", ephemeral=True)
+                return
+            if not await self._require_bot_owner(interaction, "예시 후보를 볼 수 있어요"):
+                return
+            candidates = self.store.list_bot_message_candidates(
+                guild_id=int(interaction.guild.id), limit=10
+            )
+            if not candidates:
+                await interaction.response.send_message("후보가 없어요.", ephemeral=True)
+                return
+            lines = [
+                f"#{item.message_id} (반응 {item.reaction_count}) "
+                f"{item.trigger_content[:30]} → {item.reply_content[:30]}"
+                for item in candidates
+            ]
+            await interaction.response.send_message(
+                self._truncate_for_discord("\n".join(lines)), ephemeral=True
+            )
+
+        @examples.command(name="approve", description="Approve a bot message as a few-shot example.")
+        async def examples_approve(interaction: "discord.Interaction", message_id: int) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("서버에서만 사용할 수 있어요.", ephemeral=True)
+                return
+            if not await self._require_bot_owner(interaction, "예시를 승인할 수 있어요"):
+                return
+            guild_id = int(interaction.guild.id)
+            approved = self.store.approve_bot_message_example(message_id, guild_id=guild_id)
+            if approved:
+                self.store.append_audit(
+                    guild_id=guild_id,
+                    actor_id=int(interaction.user.id),
+                    action="example_approve",
+                    detail=f"message_id={message_id}",
+                )
+            await interaction.response.send_message(
+                "예시로 승인했어요." if approved else f"메시지 #{message_id}를 찾을 수 없어요.",
+                ephemeral=True,
+            )
+
+        @examples.command(name="revoke", description="Revoke a previously approved few-shot example.")
+        async def examples_revoke(interaction: "discord.Interaction", message_id: int) -> None:
+            if interaction.guild is None:
+                await interaction.response.send_message("서버에서만 사용할 수 있어요.", ephemeral=True)
+                return
+            if not await self._require_bot_owner(interaction, "예시를 취소할 수 있어요"):
+                return
+            guild_id = int(interaction.guild.id)
+            revoked = self.store.revoke_bot_message_example(message_id, guild_id=guild_id)
+            if revoked:
+                self.store.append_audit(
+                    guild_id=guild_id,
+                    actor_id=int(interaction.user.id),
+                    action="example_revoke",
+                    detail=f"message_id={message_id}",
+                )
+            await interaction.response.send_message(
+                "예시 승인을 취소했어요." if revoked else f"메시지 #{message_id}를 찾을 수 없어요.",
+                ephemeral=True,
+            )
+
         hix.add_command(wiki)
         hix.add_command(learn)
         hix.add_command(persona)
+        hix.add_command(tone)
+        hix.add_command(examples)
         self.tree.add_command(hix)
 
     def _build_learn_sources(self, guild: "discord.Guild") -> tuple[list[LearnChannelSource], int]:
+        # Channel order is fixed at (position, id) — the same order the
+        # channel list shows in Discord's UI, so it's the least surprising
+        # default. ROADMAP.md Phase 2.4 considered making this
+        # configurable (prioritize specific channels); without a concrete
+        # case for it, adding a priority setting here would be speculative
+        # config for a need nobody has yet, so it's deferred until one
+        # shows up.
         member = guild.me
         if member is None and self.user is not None:
             member = guild.get_member(self.user.id)
@@ -718,6 +1007,21 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
     @staticmethod
     def _format_timestamp(timestamp: int) -> str:
         return datetime.fromtimestamp(timestamp, timezone.utc).replace(microsecond=0).isoformat()
+
+    @staticmethod
+    def _truncate_for_discord(text: str, *, limit: int = DISCORD_MESSAGE_CHAR_LIMIT) -> str:
+        if len(text) <= limit:
+            return text
+        return text[: limit - 3] + "..."
+
+    def _format_profile_history(self, entries: list[ProfileHistoryEntry]) -> str:
+        if not entries:
+            return "저장된 이력이 없어요."
+        lines = []
+        for entry in entries:
+            preview = entry.content[:40].replace("\n", " ")
+            lines.append(f"#{entry.id} [{entry.source}] {self._format_timestamp(entry.created_at)} — {preview}...")
+        return self._truncate_for_discord("\n".join(lines))
 
     def _on_learn_task_done(self, guild_id: int, task: asyncio.Task[None]) -> None:
         if self._learn_tasks.get(guild_id) is task:
