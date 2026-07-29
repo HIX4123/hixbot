@@ -99,46 +99,59 @@ Reply naturally as Hixbot. If it is better to stay quiet, answer with exactly: {
     return messages
 
 
-def build_summary_messages(messages: list[BufferedMessage]) -> list[ChatTurn]:
+def _build_summary_style_messages(
+    messages: list[BufferedMessage],
+    *,
+    task: str,
+    keep: str,
+    conversation_label: str,
+    system_text: str,
+    bullet_hint: bool = False,
+) -> list[ChatTurn]:
     transcript = "\n".join(
         f"[channel:{message.channel_id}] {message.author_name}: {message.content}"
         for message in messages
     )
-    prompt = f"""Summarize the following Discord conversation into a server Wiki update.
-Write in Korean. Keep durable facts, recurring jokes, game preferences, plans, and useful server context.
+    no_summary_line = (
+        f"Prefer concise Markdown bullet points. If there is no durable information worth remembering, answer exactly: {NO_SUMMARY_TOKEN}"
+        if bullet_hint
+        else f"If there is no durable information worth remembering, answer exactly: {NO_SUMMARY_TOKEN}"
+    )
+    prompt = f"""{task}
+Write in Korean. {keep}
 Do not include raw message logs. Do not include sensitive personal information.
 
 {SAFETY_FLOOR}
 
-If there is no durable information worth remembering, answer exactly: {NO_SUMMARY_TOKEN}
+{no_summary_line}
 
-Conversation:
+{conversation_label}
 {transcript}"""
     return [
-        ChatTurn("system", "You write compact Korean Markdown summaries for a small Discord server Wiki."),
+        ChatTurn("system", system_text),
         ChatTurn("user", prompt),
     ]
+
+
+def build_summary_messages(messages: list[BufferedMessage]) -> list[ChatTurn]:
+    return _build_summary_style_messages(
+        messages,
+        task="Summarize the following Discord conversation into a server Wiki update.",
+        keep="Keep durable facts, recurring jokes, game preferences, plans, and useful server context.",
+        conversation_label="Conversation:",
+        system_text="You write compact Korean Markdown summaries for a small Discord server Wiki.",
+    )
 
 
 def build_history_learn_messages(messages: list[BufferedMessage]) -> list[ChatTurn]:
-    transcript = "\n".join(
-        f"[channel:{message.channel_id}] {message.author_name}: {message.content}"
-        for message in messages
+    return _build_summary_style_messages(
+        messages,
+        task="Summarize this older Discord history batch into a server Wiki learning update.",
+        keep="Keep durable server culture, recurring jokes, game preferences, plans, relationships between topics, and useful context.",
+        conversation_label="Older conversation batch:",
+        system_text="You write compact Korean Markdown summaries from old Discord history for a server Wiki.",
+        bullet_hint=True,
     )
-    prompt = f"""Summarize this older Discord history batch into a server Wiki learning update.
-Write in Korean. Keep durable server culture, recurring jokes, game preferences, plans, relationships between topics, and useful context.
-Do not include raw message logs. Do not include sensitive personal information.
-
-{SAFETY_FLOOR}
-
-Prefer concise Markdown bullet points. If there is no durable information worth remembering, answer exactly: {NO_SUMMARY_TOKEN}
-
-Older conversation batch:
-{transcript}"""
-    return [
-        ChatTurn("system", "You write compact Korean Markdown summaries from old Discord history for a server Wiki."),
-        ChatTurn("user", prompt),
-    ]
 
 
 def build_persona_update_messages(

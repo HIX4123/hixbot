@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import datetime, timezone
-from typing import Literal
+from typing import Any, Callable, Literal
 
 from .config import Settings
+from .dashboard import DashboardServer
 from .decision_log import configure_decision_logger, log_event
 from .learning import LearnChannelSource, LearnChannelUnavailable, LearnRunConfig, LearnRunner
 from .models import BufferedMessage, LearnSourceMessage, ProfileHistoryEntry, RetrievedChunk
@@ -79,6 +80,7 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
         self.decision_logger = configure_decision_logger(settings.decision_log_path)
         self.response_judge = ResponseJudge(chat=self.chat, decision_logger=self.decision_logger)
         self.policy_engine = ResponsePolicyEngine()
+        self.dashboard = DashboardServer(self)
         self._summary_task: asyncio.Task[None] | None = None
         self._learn_tasks: dict[int, asyncio.Task[None]] = {}
 
@@ -94,12 +96,20 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
             await self.tree.sync()
             LOGGER.info("Synced global commands")
         self._summary_task = asyncio.create_task(self._summary_loop())
+        if self.settings.dashboard_enabled:
+            await self.dashboard.start(self.settings.dashboard_host, self.settings.dashboard_port)
+            LOGGER.info(
+                "Dashboard listening on http://%s:%s",
+                self.settings.dashboard_host,
+                self.settings.dashboard_port,
+            )
 
     async def close(self) -> None:
         if self._summary_task:
             self._summary_task.cancel()
         for task in self._learn_tasks.values():
             task.cancel()
+        await self.dashboard.stop()
         self.store.close()
         await super().close()
 
@@ -383,6 +393,100 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
             ephemeral=True,
         )
         return False
+
+    # The persona and tone profiles are two independent single-row tables
+    # (see storage.py) but their /hix persona and /hix tone command bodies
+    # were structurally identical copies. These four helpers hold the
+    # shared shape; each command supplies only what actually differs
+    # (store calls, permission text, response copy).
+    async def _profile_edit(
+        self,
+        interaction: "discord.Interaction",
+        *,
+        text: str,
+        permission_phrase: str,
+        save: Callable[[str, int], Any],
+        render_text: Callable[[Any], str],
+        success_prefix: str,
+        audit_action: str,
+    ) -> None:
+        if not await self._require_bot_owner(interaction, permission_phrase):
+            return
+        profile = save(text, int(interaction.user.id))
+        self.store.append_audit(
+            guild_id=int(interaction.guild.id) if interaction.guild else None,
+            actor_id=int(interaction.user.id),
+            action=audit_action,
+            detail=f"length={len(text)}",
+        )
+        await interaction.response.send_message(
+            self._truncate_for_discord(f"{success_prefix}\n\n{render_text(profile)}"),
+            ephemeral=True,
+        )
+
+    async def _profile_reset(
+        self,
+        interaction: "discord.Interaction",
+        *,
+        permission_phrase: str,
+        reset: Callable[[], bool],
+        success_text: str,
+        empty_text: str,
+        audit_action: str,
+    ) -> None:
+        if not await self._require_bot_owner(interaction, permission_phrase):
+            return
+        deleted = reset()
+        self.store.append_audit(
+            guild_id=int(interaction.guild.id) if interaction.guild else None,
+            actor_id=int(interaction.user.id),
+            action=audit_action,
+            detail=f"deleted={deleted}",
+        )
+        await interaction.response.send_message(
+            success_text if deleted else empty_text,
+            ephemeral=True,
+        )
+
+    async def _profile_history(
+        self,
+        interaction: "discord.Interaction",
+        *,
+        kind: str,
+        permission_phrase: str,
+    ) -> None:
+        if not await self._require_bot_owner(interaction, permission_phrase):
+            return
+        await interaction.response.send_message(
+            self._format_profile_history(self.store.list_profile_history(kind, limit=10)),
+            ephemeral=True,
+        )
+
+    async def _profile_rollback(
+        self,
+        interaction: "discord.Interaction",
+        *,
+        kind: str,
+        history_id: int,
+        permission_phrase: str,
+        audit_action: str,
+    ) -> None:
+        if not await self._require_bot_owner(interaction, permission_phrase):
+            return
+        restored = self.store.rollback_profile(kind, history_id, actor_id=int(interaction.user.id))
+        if restored is None:
+            await interaction.response.send_message(f"이력 #{history_id}를 찾을 수 없어요.", ephemeral=True)
+            return
+        self.store.append_audit(
+            guild_id=int(interaction.guild.id) if interaction.guild else None,
+            actor_id=int(interaction.user.id),
+            action=audit_action,
+            detail=f"history_id={history_id}",
+        )
+        await interaction.response.send_message(
+            self._truncate_for_discord(f"이력 #{history_id}로 롤백했어요.\n\n{restored}"),
+            ephemeral=True,
+        )
 
     async def _summarize_guild(self, guild_id: int) -> None:
         """Summarize each channel separately rather than pooling the whole
@@ -743,71 +847,43 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
 
         @persona.command(name="reset", description="Reset the global Hixbot persona profile.")
         async def persona_reset(interaction: "discord.Interaction") -> None:
-            if not self.settings.is_bot_owner(int(interaction.user.id)):
-                await interaction.response.send_message(
-                    "봇 소유자만 전역 성격 프로필을 초기화할 수 있어요. `BOT_OWNER_IDS`를 확인해 주세요.",
-                    ephemeral=True,
-                )
-                return
-            deleted = self.store.reset_persona_profile()
-            self.store.append_audit(
-                guild_id=int(interaction.guild.id) if interaction.guild else None,
-                actor_id=int(interaction.user.id),
-                action="persona_reset",
-                detail=f"deleted={deleted}",
-            )
-            await interaction.response.send_message(
-                "전역 Hixbot 성격 프로필을 초기화했어요." if deleted else "초기화할 전역 성격 프로필이 없어요.",
-                ephemeral=True,
+            await self._profile_reset(
+                interaction,
+                permission_phrase="전역 성격 프로필을 초기화할 수 있어요",
+                reset=self.store.reset_persona_profile,
+                success_text="전역 Hixbot 성격 프로필을 초기화했어요.",
+                empty_text="초기화할 전역 성격 프로필이 없어요.",
+                audit_action="persona_reset",
             )
 
         @persona.command(name="edit", description="Manually overwrite the global Hixbot persona profile.")
         async def persona_edit(interaction: "discord.Interaction", text: str) -> None:
-            if not await self._require_bot_owner(interaction, "전역 성격 프로필을 수정할 수 있어요"):
-                return
-            profile = self.store.save_persona_profile(
-                text,
-                message_count_delta=0,
-                source="manual",
-                actor_id=int(interaction.user.id),
-            )
-            self.store.append_audit(
-                guild_id=int(interaction.guild.id) if interaction.guild else None,
-                actor_id=int(interaction.user.id),
-                action="persona_edit",
-                detail=f"length={len(text)}",
-            )
-            await interaction.response.send_message(
-                self._truncate_for_discord(f"전역 성격 프로필을 수동으로 갱신했어요.\n\n{profile.profile_markdown}"),
-                ephemeral=True,
+            await self._profile_edit(
+                interaction,
+                text=text,
+                permission_phrase="전역 성격 프로필을 수정할 수 있어요",
+                save=lambda t, actor_id: self.store.save_persona_profile(
+                    t, message_count_delta=0, source="manual", actor_id=actor_id
+                ),
+                render_text=lambda profile: profile.profile_markdown,
+                success_prefix="전역 성격 프로필을 수동으로 갱신했어요.",
+                audit_action="persona_edit",
             )
 
         @persona.command(name="history", description="List recent global persona profile versions.")
         async def persona_history(interaction: "discord.Interaction") -> None:
-            if not await self._require_bot_owner(interaction, "전역 성격 프로필 이력을 볼 수 있어요"):
-                return
-            await interaction.response.send_message(
-                self._format_profile_history(self.store.list_profile_history("persona", limit=10)),
-                ephemeral=True,
+            await self._profile_history(
+                interaction, kind="persona", permission_phrase="전역 성격 프로필 이력을 볼 수 있어요"
             )
 
         @persona.command(name="rollback", description="Roll back the global persona profile to a past version.")
         async def persona_rollback(interaction: "discord.Interaction", history_id: int) -> None:
-            if not await self._require_bot_owner(interaction, "전역 성격 프로필을 롤백할 수 있어요"):
-                return
-            restored = self.store.rollback_profile("persona", history_id, actor_id=int(interaction.user.id))
-            if restored is None:
-                await interaction.response.send_message(f"이력 #{history_id}를 찾을 수 없어요.", ephemeral=True)
-                return
-            self.store.append_audit(
-                guild_id=int(interaction.guild.id) if interaction.guild else None,
-                actor_id=int(interaction.user.id),
-                action="persona_rollback",
-                detail=f"history_id={history_id}",
-            )
-            await interaction.response.send_message(
-                self._truncate_for_discord(f"이력 #{history_id}로 롤백했어요.\n\n{restored}"),
-                ephemeral=True,
+            await self._profile_rollback(
+                interaction,
+                kind="persona",
+                history_id=history_id,
+                permission_phrase="전역 성격 프로필을 롤백할 수 있어요",
+                audit_action="persona_rollback",
             )
 
         @tone.command(name="status", description="Show the learned tone descriptor.")
@@ -828,62 +904,39 @@ class HixbotClient(_DiscordClientBase):  # type: ignore[misc, valid-type]
 
         @tone.command(name="edit", description="Manually overwrite the learned tone descriptor.")
         async def tone_edit(interaction: "discord.Interaction", text: str) -> None:
-            if not await self._require_bot_owner(interaction, "톤을 수정할 수 있어요"):
-                return
-            profile = self.store.save_tone_profile(text, source="manual", actor_id=int(interaction.user.id))
-            self.store.append_audit(
-                guild_id=int(interaction.guild.id) if interaction.guild else None,
-                actor_id=int(interaction.user.id),
-                action="tone_edit",
-                detail=f"length={len(text)}",
-            )
-            await interaction.response.send_message(
-                self._truncate_for_discord(f"톤을 수동으로 갱신했어요.\n\n{profile.tone_markdown}"),
-                ephemeral=True,
+            await self._profile_edit(
+                interaction,
+                text=text,
+                permission_phrase="톤을 수정할 수 있어요",
+                save=lambda t, actor_id: self.store.save_tone_profile(t, source="manual", actor_id=actor_id),
+                render_text=lambda profile: profile.tone_markdown,
+                success_prefix="톤을 수동으로 갱신했어요.",
+                audit_action="tone_edit",
             )
 
         @tone.command(name="reset", description="Reset the learned tone descriptor.")
         async def tone_reset(interaction: "discord.Interaction") -> None:
-            if not await self._require_bot_owner(interaction, "톤을 초기화할 수 있어요"):
-                return
-            deleted = self.store.reset_tone_profile()
-            self.store.append_audit(
-                guild_id=int(interaction.guild.id) if interaction.guild else None,
-                actor_id=int(interaction.user.id),
-                action="tone_reset",
-                detail=f"deleted={deleted}",
-            )
-            await interaction.response.send_message(
-                "학습된 톤을 초기화했어요." if deleted else "초기화할 톤이 없어요.",
-                ephemeral=True,
+            await self._profile_reset(
+                interaction,
+                permission_phrase="톤을 초기화할 수 있어요",
+                reset=self.store.reset_tone_profile,
+                success_text="학습된 톤을 초기화했어요.",
+                empty_text="초기화할 톤이 없어요.",
+                audit_action="tone_reset",
             )
 
         @tone.command(name="history", description="List recent tone descriptor versions.")
         async def tone_history(interaction: "discord.Interaction") -> None:
-            if not await self._require_bot_owner(interaction, "톤 이력을 볼 수 있어요"):
-                return
-            await interaction.response.send_message(
-                self._format_profile_history(self.store.list_profile_history("tone", limit=10)),
-                ephemeral=True,
-            )
+            await self._profile_history(interaction, kind="tone", permission_phrase="톤 이력을 볼 수 있어요")
 
         @tone.command(name="rollback", description="Roll back the tone descriptor to a past version.")
         async def tone_rollback(interaction: "discord.Interaction", history_id: int) -> None:
-            if not await self._require_bot_owner(interaction, "톤을 롤백할 수 있어요"):
-                return
-            restored = self.store.rollback_profile("tone", history_id, actor_id=int(interaction.user.id))
-            if restored is None:
-                await interaction.response.send_message(f"이력 #{history_id}를 찾을 수 없어요.", ephemeral=True)
-                return
-            self.store.append_audit(
-                guild_id=int(interaction.guild.id) if interaction.guild else None,
-                actor_id=int(interaction.user.id),
-                action="tone_rollback",
-                detail=f"history_id={history_id}",
-            )
-            await interaction.response.send_message(
-                self._truncate_for_discord(f"이력 #{history_id}로 롤백했어요.\n\n{restored}"),
-                ephemeral=True,
+            await self._profile_rollback(
+                interaction,
+                kind="tone",
+                history_id=history_id,
+                permission_phrase="톤을 롤백할 수 있어요",
+                audit_action="tone_rollback",
             )
 
         @examples.command(name="list", description="List candidate bot messages for few-shot examples.")
