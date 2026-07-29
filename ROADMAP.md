@@ -250,6 +250,60 @@ Phase 2 다른 작업을 하다가 지나가는 김에 정리하면 되는 것�
       설정 항목을 추가하는 건 투기적이라고 판단했습니다(`bot.py`
       `_build_learn_sources`에 결정 근거 주석).
 
+### 2.5 디버깅 창(Dashboard) 개선
+
+로컬에 이미 상당히 완성된 대시보드(`hixbot/dashboard.py`, aiohttp 기반,
+health/learn jobs/persona/mutes/channel policy/audit log/config/Wiki
+CRUD+RAG 검색 테스트)가 있지만, 아직 git에 커밋되지 않았고 봇 실행
+경로에도 연결되어 있지 않습니다 — `Settings`에 `dashboard_host`/
+`dashboard_port` 필드 자체가 없어서 `handle_config`가 그대로 실행되면
+에러가 납니다. 그래서 지금은 켜본 적 없는 미완성 기능입니다.
+
+- [ ] `Settings`에 `dashboard_host`/`dashboard_port`를 추가하고
+      `run_bot()`에서 `DashboardServer`를 실제로 기동합니다.
+- [ ] 톤 프로필 카드를 추가합니다 — 현재는 페르소나 카드만 있고, Phase
+      2.3에서 추가된 톤 학습이 반영되어 있지 않습니다.
+- [ ] few-shot 예시(`bot_message_log`) 목록/승인/취소를 대시보드에서도
+      가능하게 합니다 — 지금은 `/hix examples`로만 가능합니다.
+- [ ] **`decisions.log` 집계 패널을 추가합니다** — 게이트 탈락 사유별
+      비율, RESPOND/STAY_QUIET 비율, 판단 지연시간 p50/p95를 대시보드에서
+      바로 보여줍니다. 이 패널이 있으면 Phase 2.1/2.2의 실측 작업 대부분을
+      로그를 직접 grep하지 않고 진행할 수 있습니다.
+- [ ] 지금은 인증 없이 로컬 전용을 가정한 상태입니다 — 외부에 열어둘
+      계획이 생기면 최소한의 접근 제어부터 필요합니다.
+
+### 2.6 코드 정리 (ponytail 감사 결과)
+
+`ponytail-audit`로 전체 코드베이스를 점검했습니다. Phase 2.4와 같은
+성격 — 급하지 않고, 지나가는 김에 처리하면 되는 것들입니다.
+
+- [ ] **페르소나/톤 시스템 중복 제거** — `storage.py`의
+      `get/save/reset_persona_profile`과 `get/save/reset_tone_profile`,
+      `persona.py`의 `PersonaProfileUpdater`와 `tone.py`의
+      `ToneProfileUpdater`, `bot.py`의 `/hix persona *`와 `/hix tone *`
+      커맨드(edit/reset/history/rollback)가 구조적으로 거의 동일합니다.
+      이미 `profile_history` 테이블도 `kind` 컬럼으로 persona/tone을
+      공유하고 있으니, `kind`를 받는 공통 프로필 저장소/커맨드로 합치면
+      150줄 이상 줄어들 것으로 보입니다. (단, 톤 쪽에만 있는 형식 검증
+      `validate_tone_format`/`mentions_specific_person`은 kind별 훅으로
+      남겨야 합니다.)
+- [ ] **`wiki.py`의 `append_summary`/`append_history_summary` 중복
+      제거** — 메타데이터 블록만 다르고 파일에 append하는 로직은
+      동일합니다.
+- [ ] **`prompts.py`의 `build_summary_messages`/
+      `build_history_learn_messages` 중복 제거** — transcript 조립과
+      프롬프트 뼈대가 거의 같습니다.
+- [ ] **`hixbot/output_markers.py` 삭제** — 어디서도 import되지 않는
+      죽은 코드입니다. `matches_sentinel()`(prompts.py)로 이미 대체된
+      이전 시도로 보입니다.
+- [ ] (검토만) **Qdrant 클라이언트를 공식 `qdrant-client` 라이브러리로
+      교체할지 검토** — `retriever.py`가 raw aiohttp로 Qdrant REST
+      API(컬렉션 생성/upsert/search/delete)를 직접 구현하고 있습니다.
+      의존성이 하나 늘지만 재시도/커넥션 풀링을 얻고 이 파일 분량을
+      절반 가까이 줄일 수 있습니다. 의존성 추가 지양 원칙과는 반대
+      방향이라, 바로 채택하기보다 트레이드오프를 판단할 항목으로만
+      남깁니다.
+
 ## Phase 3 — 기능 확장 (여유 있을 때)
 
 Phase 2로 응답 타이밍/품질이 안정된 뒤에 시도합니다.
