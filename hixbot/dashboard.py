@@ -508,32 +508,36 @@ function escHtml(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 }
 
-async function fetchAll() {
-  try {
-    const [health, jobs, persona, tone, decisionStats, policies, mutes, audit, cfg] = await Promise.all([
-      fetch('/api/health').then(r=>r.json()),
-      fetch('/api/learn-jobs').then(r=>r.json()),
-      fetch('/api/persona').then(r=>r.json()),
-      fetch('/api/tone').then(r=>r.json()),
-      fetch('/api/decision-stats').then(r=>r.json()),
-      fetch('/api/channel-policies').then(r=>r.json()),
-      fetch('/api/mutes').then(r=>r.json()),
-      fetch('/api/audit-log').then(r=>r.json()),
-      fetch('/api/config').then(r=>r.json()),
-    ]);
-    renderHealth(health);
-    renderLearnJobs(jobs);
-    renderPersona(persona);
-    renderTone(tone);
-    renderDecisionStats(decisionStats);
-    renderPolicies(policies);
-    renderMutes(mutes);
-    renderAudit(audit);
-    renderConfig(cfg);
-    document.getElementById('last-updated').textContent = new Date().toLocaleTimeString('ko-KR', {hour12:false});
-  } catch(e) {
-    document.getElementById('last-updated').textContent = 'Error: ' + e.message;
+function renderOrFail(elementId, data, renderFn) {
+  // Some panels (e.g. learn-jobs, channel-policies) call SQLiteStore
+  // methods that don't exist yet and 500 (see ROADMAP.md 2.5). One
+  // panel failing shouldn't blank the rest, so each card renders itself
+  // independently instead of behind a single Promise.all.
+  if (data === null) {
+    document.getElementById(elementId).innerHTML = '<div class="empty" style="color:#f87171">불러오기 실패</div>';
+    return;
   }
+  renderFn(data);
+}
+
+async function fetchAll() {
+  const specs = [
+    ['/api/health', 'health-grid', renderHealth],
+    ['/api/learn-jobs', 'learn-jobs-wrap', renderLearnJobs],
+    ['/api/persona', 'persona-wrap', renderPersona],
+    ['/api/tone', 'tone-wrap', renderTone],
+    ['/api/decision-stats', 'decision-stats-wrap', renderDecisionStats],
+    ['/api/channel-policies', 'policies-wrap', renderPolicies],
+    ['/api/mutes', 'mutes-wrap', renderMutes],
+    ['/api/audit-log', 'audit-wrap', renderAudit],
+    ['/api/config', 'cfg-grid', renderConfig],
+  ];
+  const results = await Promise.allSettled(specs.map(([url]) => fetch(url).then(r => r.json())));
+  results.forEach((result, i) => {
+    const [, elementId, renderFn] = specs[i];
+    renderOrFail(elementId, result.status === 'fulfilled' ? result.value : null, renderFn);
+  });
+  document.getElementById('last-updated').textContent = new Date().toLocaleTimeString('ko-KR', {hour12:false});
 }
 
 async function stopLearn(guildId) {
